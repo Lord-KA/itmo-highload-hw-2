@@ -51,7 +51,7 @@ public:
                     success = std::move(*response);
                 } else if (std::holds_alternative<RequestFailed>(result)) {
                     failed = true;
-                }
+                } // else Cancelled
             } catch (...) {
                 exception = std::current_exception();
             }
