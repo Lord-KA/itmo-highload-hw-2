@@ -1,0 +1,52 @@
+[
+  {
+    "directory": "/home/user/Documents/ITMO/highload/hw2",
+    "arguments": ["g++", "-std=c++20", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread", "-Iinclude", "-c", "src/common.cpp"],
+    "file": "/home/user/Documents/ITMO/highload/hw2/src/common.cpp"
+  },
+  {
+    "directory": "/home/user/Documents/ITMO/highload/hw2",
+    "arguments": ["g++", "-std=c++20", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread", "-Iinclude", "-c", "src/scripted_endpoint.cpp"],
+    "file": "/home/user/Documents/ITMO/highload/hw2/src/scripted_endpoint.cpp"
+  },
+  {
+    "directory": "/home/user/Documents/ITMO/highload/hw2",
+    "arguments": ["g++", "-std=c++20", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread", "-Iinclude", "-c", "src/retry_client.cpp"],
+    "file": "/home/user/Documents/ITMO/highload/hw2/src/retry_client.cpp"
+  },
+  {
+    "directory": "/home/user/Documents/ITMO/highload/hw2",
+    "arguments": ["g++", "-std=c++20", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread", "-Iinclude", "-c", "src/exponential_backoff_client.cpp"],
+    "file": "/home/user/Documents/ITMO/highload/hw2/src/exponential_backoff_client.cpp"
+  },
+  {
+    "directory": "/home/user/Documents/ITMO/highload/hw2",
+    "arguments": ["g++", "-std=c++20", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread", "-Iinclude", "-c", "src/retry_attempt.cpp"],
+    "file": "/home/user/Documents/ITMO/highload/hw2/src/retry_attempt.cpp"
+  },
+  {
+    "directory": "/home/user/Documents/ITMO/highload/hw2",
+    "arguments": ["g++", "-std=c++20", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread", "-Iinclude", "-c", "src/round_robin_client.cpp"],
+    "file": "/home/user/Documents/ITMO/highload/hw2/src/round_robin_client.cpp"
+  },
+  {
+    "directory": "/home/user/Documents/ITMO/highload/hw2",
+    "arguments": ["g++", "-std=c++20", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread", "-Iinclude", "-c", "src/hedging_client.cpp"],
+    "file": "/home/user/Documents/ITMO/highload/hw2/src/hedging_client.cpp"
+  },
+  {
+    "directory": "/home/user/Documents/ITMO/highload/hw2",
+    "arguments": ["g++", "-std=c++20", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread", "-Iinclude", "-c", "src/default_client.cpp"],
+    "file": "/home/user/Documents/ITMO/highload/hw2/src/default_client.cpp"
+  },
+  {
+    "directory": "/home/user/Documents/ITMO/highload/hw2",
+    "arguments": ["g++", "-std=c++20", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread", "-Iinclude", "-c", "src/weighted_round_robin_client.cpp"],
+    "file": "/home/user/Documents/ITMO/highload/hw2/src/weighted_round_robin_client.cpp"
+  },
+  {
+    "directory": "/home/user/Documents/ITMO/highload/hw2",
+    "arguments": ["g++", "-std=c++20", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread", "-Iinclude", "-c", "tests/tests.cpp"],
+    "file": "/home/user/Documents/ITMO/highload/hw2/tests/tests.cpp"
+  }
+]
