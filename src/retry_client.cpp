@@ -1,5 +1,5 @@
 #include "resilience/retry_client.hpp"
-#include "resilience/detail/attempt.hpp"
+#include "resilience/common.hpp"
 
 #include <algorithm>
 #include <utility>

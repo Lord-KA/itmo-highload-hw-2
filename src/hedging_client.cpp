@@ -1,5 +1,5 @@
 #include "resilience/hedging_client.hpp"
-#include "resilience/detail/attempt.hpp"
+#include "resilience/common.hpp"
 
 #include <algorithm>
 #include <condition_variable>

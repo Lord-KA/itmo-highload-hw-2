@@ -1,12 +1,81 @@
 #include "resilience/retry_attempt.hpp"
-#include "resilience/detail/attempt.hpp"
+#include "resilience/common.hpp"
 
 #include <algorithm>
+#include <condition_variable>
+#include <exception>
+#include <future>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <utility>
+#include <variant>
 
 namespace resilience {
+
+namespace {
+
+enum class AttemptFailure {
+    timeout,
+    cancelled,
+};
+
+using AttemptResult = std::variant<Response, AttemptFailure>;
+
+struct Completion {
+    std::optional<Response> response;
+    detail::Clock::time_point completed_at;
+};
+
+// Runs one endpoint call and joins its worker before returning.
+AttemptResult send_until(IEndpoint& endpoint, detail::Clock::time_point deadline,
+                         std::stop_token stop) {
+    if (stop.stop_requested()) {
+        return AttemptFailure::cancelled;
+    }
+    if (detail::Clock::now() >= deadline) {
+        return AttemptFailure::timeout;
+    }
+
+    std::promise<Completion> promise;
+    auto future = promise.get_future();
+    std::jthread worker(
+        [&endpoint, deadline, stop, promise = std::move(promise)](
+            std::stop_token worker_stop) mutable {
+            try {
+                if (stop.stop_requested() || worker_stop.stop_requested() ||
+                    detail::Clock::now() >= deadline) {
+                    promise.set_value({std::nullopt, detail::Clock::now()});
+                    return;
+                }
+                auto response = endpoint.send(worker_stop);
+                promise.set_value({std::move(response), detail::Clock::now()});
+            } catch (...) {
+                promise.set_exception(std::current_exception());
+            }
+        });
+    std::stop_callback forward_stop(stop, [&worker] { worker.request_stop(); });
+
+    if (future.wait_until(deadline) != std::future_status::ready) {
+        worker.request_stop();
+        return stop.stop_requested() ? AttemptFailure::cancelled : AttemptFailure::timeout;
+    }
+
+    auto completion = future.get();
+    if (stop.stop_requested()) {
+        return AttemptFailure::cancelled;
+    }
+    if (completion.completed_at >= deadline) {
+        return AttemptFailure::timeout;
+    }
+    if (!completion.response) {
+        throw std::logic_error("endpoint cancelled without a stop request");
+    }
+    return std::move(*completion.response);
+}
+
+} // namespace
 
 detail::Clock::time_point make_request_deadline(const RetryOptions& options) {
     if (options.max_attempts == 0) {
@@ -48,11 +117,11 @@ RetryStepResult execute_attempt(IEndpoint& endpoint, RetryOptions& remaining,
         request_deadline, detail::deadline_after(now, remaining.subrequest_latency_budget));
     --remaining.max_attempts;
     std::optional<Response> response;
-    auto attempt = detail::send_until(endpoint, deadline, stop);
+    auto attempt = send_until(endpoint, deadline, stop);
     if (auto* reply = std::get_if<Response>(&attempt)) {
         response = std::move(*reply);
     } else {
-        if (std::get<detail::AttemptFailure>(attempt) == detail::AttemptFailure::cancelled) {
+        if (std::get<AttemptFailure>(attempt) == AttemptFailure::cancelled) {
             return Result{Cancelled{}};
         }
     }

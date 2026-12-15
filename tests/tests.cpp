@@ -1,4 +1,3 @@
-#include "resilience/detail/attempt.hpp"
 #include "resilience/default_client.hpp"
 #include "resilience/exponential_backoff_client.hpp"
 #include "resilience/hedging_client.hpp"
@@ -411,47 +410,6 @@ void retries_propagate_endpoint_exceptions() {
         RetryClient{}.execute(endpoint, RetryOptions{});
     });
     require(endpoint.calls() == 2, "unexpected exception was retried");
-}
-
-void shared_attempt_skips_expired_and_cancelled_calls() {
-    ScriptedEndpoint endpoint({{0ms, {200, "unused"}}});
-    const auto expired = detail::send_until(endpoint, Clock::now() - 1ms);
-    require(std::get<detail::AttemptFailure>(expired) == detail::AttemptFailure::timeout,
-            "expired attempt did not return timeout");
-
-    std::stop_source source;
-    source.request_stop();
-    const auto cancelled = detail::send_until(endpoint, Clock::now() + 1s, source.get_token());
-    require(std::get<detail::AttemptFailure>(cancelled) == detail::AttemptFailure::cancelled,
-            "pre-cancelled attempt did not return cancellation");
-    require(endpoint.calls() == 0, "expired or cancelled attempt called the endpoint");
-}
-
-void shared_attempt_forwards_external_cancellation() {
-    class SignallingEndpoint final : public IEndpoint {
-    public:
-        std::promise<void> started;
-        ScriptedEndpoint endpoint{{{std::nullopt, {}}}};
-
-        std::optional<Response> send(std::stop_token stop) override {
-            started.set_value();
-            return endpoint.send(stop);
-        }
-    } endpoint;
-
-    auto started = endpoint.started.get_future();
-    std::promise<detail::AttemptResult> promise;
-    auto future = promise.get_future();
-    std::jthread caller([&](std::stop_token stop) {
-        promise.set_value(detail::send_until(endpoint, Clock::now() + 5s, stop));
-    });
-    require(started.wait_for(1s) == std::future_status::ready, "attempt never started");
-    caller.request_stop();
-    require(future.wait_for(1s) == std::future_status::ready,
-            "external cancellation did not interrupt the attempt");
-    require(std::get<detail::AttemptFailure>(future.get()) == detail::AttemptFailure::cancelled,
-            "external cancellation was reported as timeout");
-    require(endpoint.endpoint.calls() == 1, "cancellation triggered another attempt");
 }
 
 void clients_honor_preexisting_cancellation() {
@@ -1319,10 +1277,6 @@ int main() {
         {"zero error budgets stop on first error", zero_error_budgets_stop_on_first_error},
         {"retries reject invalid latencies", retries_reject_invalid_latencies},
         {"retries propagate endpoint exceptions", retries_propagate_endpoint_exceptions},
-        {"shared attempt skips expired and cancelled calls",
-         shared_attempt_skips_expired_and_cancelled_calls},
-        {"shared attempt forwards external cancellation",
-         shared_attempt_forwards_external_cancellation},
         {"clients honor preexisting cancellation", clients_honor_preexisting_cancellation},
         {"backoff grows after failures and timeouts", backoff_grows_after_failures_and_timeouts},
         {"backoff caps delays", backoff_caps_delays},
