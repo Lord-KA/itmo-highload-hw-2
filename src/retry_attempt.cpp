@@ -61,13 +61,13 @@ RetryStepResult execute_attempt(IEndpoint& endpoint, RetryOptions& remaining,
             return Result{Cancelled{attempts}};
         }
     }
-    if (stop.stop_requested()) {
-        return Result{Cancelled{attempts}};
-    }
-
-    // send_until verified arrival time; worker cleanup can cross the deadline.
+    // send_until accepted this response before cleanup. A later stop request
+    // or deadline must not discard an already accepted successful response.
     if (last_response && last_response->status >= 200 && last_response->status < 300) {
         return Result{std::move(*last_response)};
+    }
+    if (stop.stop_requested()) {
+        return Result{Cancelled{attempts}};
     }
     if (detail::Clock::now() >= request_deadline) {
         return error(ExhaustedBudget::latency);

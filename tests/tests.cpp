@@ -1,13 +1,16 @@
 #include "resilience/detail/attempt.hpp"
 #include "resilience/exponential_backoff_client.hpp"
+#include "resilience/hedging_client.hpp"
 #include "resilience/retry_client.hpp"
 #include "resilience/round_robin_client.hpp"
 #include "resilience/scripted_endpoint.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <exception>
 #include <future>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -782,6 +785,209 @@ void round_robin_honors_external_cancellation() {
             "cancelled request advanced to another replica");
 }
 
+void hedging_returns_first_success_without_fanout() {
+    ScriptedEndpoint first({{0ms, {201, "first"}}});
+    ScriptedEndpoint second({{0ms, {200, "unused"}}});
+    HedgingClient client({100ms});
+    const IMultiClient& multi = client;
+    const auto result = multi.execute({&first, &second}, RetryOptions{});
+    const auto* response = std::get_if<Response>(&result);
+    require(response && response->status == 201 && response->body == "first",
+            "hedging did not preserve the first success");
+    require(first.calls() == 1 && second.calls() == 0, "unnecessary hedge was launched");
+}
+
+void hedging_keeps_first_request_running() {
+    ScriptedEndpoint first({{40ms, {200, "first"}}});
+    ScriptedEndpoint second({{std::nullopt, {}}});
+    RetryOptions options;
+    options.subrequest_latency_budget = 1ms;
+    HedgingClient client({10ms});
+    const auto start = Clock::now();
+    const auto result = client.execute({&first, &second}, options);
+    const auto* response = std::get_if<Response>(&result);
+    require(response && response->body == "first", "first request was cancelled at hedge time");
+    require(first.calls() == 1 && second.calls() == 1, "hedge did not start exactly once");
+    require(Clock::now() - start < 500ms, "losing hanging request was not cancelled");
+}
+
+void hedging_preserves_success_during_worker_cleanup() {
+    class EndpointWithSlowCleanup final : public IEndpoint {
+    public:
+        std::optional<Response> send(std::stop_token) override {
+            struct Cleanup {
+                ~Cleanup() { std::this_thread::sleep_for(150ms); }
+            };
+            thread_local Cleanup cleanup;
+            return Response{200, "on time"};
+        }
+    } first;
+    ScriptedEndpoint second({{0ms, {200, "unused"}}});
+    RetryOptions options;
+    options.latency_budget = 100ms;
+    HedgingClient client({5s});
+    const auto result = client.execute({&first, &second}, options);
+    const auto* response = std::get_if<Response>(&result);
+    require(response && response->body == "on time",
+            "deadline cancellation discarded an already accepted success");
+    require(second.calls() == 0, "cleanup triggered an extra request");
+}
+
+void hedging_launches_all_remaining_replicas_concurrently() {
+    struct Gate {
+        std::mutex mutex;
+        std::condition_variable_any wake;
+        std::vector<Clock::time_point> starts;
+    } gate;
+    class GateEndpoint final : public IEndpoint {
+    public:
+        GateEndpoint(Gate& gate, std::string body) : gate_(gate), body_(std::move(body)) {}
+
+        std::optional<Response> send(std::stop_token stop) override {
+            std::unique_lock lock(gate_.mutex);
+            gate_.starts.push_back(Clock::now());
+            gate_.wake.notify_all();
+            gate_.wake.wait(lock, stop, [&] { return gate_.starts.size() == 3; });
+            if (stop.stop_requested()) {
+                return std::nullopt;
+            }
+            return Response{200, body_};
+        }
+
+    private:
+        Gate& gate_;
+        const std::string body_;
+    } second(gate, "B"), third(gate, "C"), fourth(gate, "D");
+    ScriptedEndpoint first({{std::nullopt, {}}});
+    HedgingClient client({10ms});
+    const auto start = Clock::now();
+    const auto result = client.execute({&first, &second, &third, &fourth}, RetryOptions{});
+    const auto* response = std::get_if<Response>(&result);
+    require(response && (response->body == "B" || response->body == "C" || response->body == "D"),
+            "parallel replicas did not publish a valid winner");
+    require(gate.starts.size() == 3, "remaining replicas were not all launched");
+    for (const auto time : gate.starts) {
+        require(time - start >= 10ms, "replica started before hedging delay");
+    }
+    require(first.calls() == 1, "first endpoint was retried");
+}
+
+void hedging_fans_out_immediately_after_early_error() {
+    ScriptedEndpoint first({{0ms, {500, "failure"}}});
+    ScriptedEndpoint second({{0ms, {400, "fast error"}}});
+    ScriptedEndpoint third({{5ms, {200, "third"}}});
+    RetryOptions options;
+    options.max_attempts = 0;
+    options.fast_errors = 0;
+    options.failures = 0;
+    options.timeouts = 0;
+    options.subrequest_latency_budget = 0ms;
+    HedgingClient client({5s});
+    const auto result = client.execute({&first, &second, &third}, options);
+    const auto* response = std::get_if<Response>(&result);
+    require(response && response->body == "third", "early errors stopped hedging or delayed fanout");
+    require(first.calls() == 1 && second.calls() == 1 && third.calls() == 1,
+            "hedging did not call each replica exactly once");
+}
+
+void hedging_returns_when_all_replicas_fail() {
+    ScriptedEndpoint first({{0ms, {400, "first"}}});
+    ScriptedEndpoint second({{0ms, {503, "second"}}});
+    HedgingClient client({5s});
+    const auto start = Clock::now();
+    const auto result = client.execute({&first, &second}, RetryOptions{});
+    const auto* error = std::get_if<AllReplicasFailed>(&result);
+    require(error && error->attempts == 2 && error->last_response,
+            "all failed replicas were not reported separately from timeout");
+    require(Clock::now() - start < 500ms, "all failed replicas waited until the deadline");
+    require(first.calls() == 1 && second.calls() == 1, "failed replica was retried");
+}
+
+void hedging_enforces_one_overall_deadline() {
+    for (const auto delay : {10ms, 5000ms}) {
+        ScriptedEndpoint first({{std::nullopt, {}}});
+        ScriptedEndpoint second({{std::nullopt, {}}});
+        RetryOptions options;
+        options.latency_budget = 50ms;
+        HedgingClient client({delay});
+        const auto start = Clock::now();
+        const auto result = client.execute({&first, &second}, options);
+        const auto elapsed = Clock::now() - start;
+        const auto* error = std::get_if<RetryError>(&result);
+        require(error && error->budget == ExhaustedBudget::latency,
+                "hanging replicas did not report latency exhaustion");
+        require(elapsed >= 50ms && elapsed < 500ms, "replicas restarted the overall deadline");
+        require(first.calls() == 1 && second.calls() <= 1, "hanging replica was retried");
+        if (delay > options.latency_budget) {
+            require(second.calls() == 0, "hedge launched after the overall deadline");
+        }
+    }
+}
+
+void hedging_honors_external_cancellation() {
+    class SignallingEndpoint final : public IEndpoint {
+    public:
+        std::promise<void> started;
+        ScriptedEndpoint endpoint{{{std::nullopt, {}}}};
+
+        std::optional<Response> send(std::stop_token stop) override {
+            started.set_value();
+            return endpoint.send(stop);
+        }
+    } first;
+    ScriptedEndpoint second({{0ms, {200, "unused"}}});
+    HedgingClient client({5s});
+    RetryOptions options;
+    options.latency_budget = 5s;
+    std::stop_source source;
+    source.request_stop();
+    require(std::get<Cancelled>(client.execute({&first, &second}, options, source.get_token()))
+                .attempts == 0, "pre-cancelled hedging started work");
+
+    auto started = first.started.get_future();
+    std::promise<Result> promise;
+    auto future = promise.get_future();
+    std::jthread caller([&](std::stop_token stop) {
+        promise.set_value(client.execute({&first, &second}, options, stop));
+    });
+    require(started.wait_for(1s) == std::future_status::ready, "hedging never started");
+    caller.request_stop();
+    require(future.wait_for(1s) == std::future_status::ready, "hedging cancellation blocked");
+    const auto result = future.get();
+    require(std::get<Cancelled>(result).attempts == 1, "wrong cancelled attempt count");
+    require(first.endpoint.calls() == 1 && second.calls() == 0,
+            "cancellation launched extra hedges");
+}
+
+void hedging_propagates_worker_exceptions() {
+    class ThrowingEndpoint final : public IEndpoint {
+    public:
+        std::optional<Response> send(std::stop_token) override {
+            throw std::runtime_error("unexpected endpoint error");
+        }
+    } failing;
+    ScriptedEndpoint hanging({{std::nullopt, {}}});
+    HedgingClient client({0ms});
+    require_throws<std::runtime_error>([&] {
+        client.execute({&hanging, &failing}, RetryOptions{});
+    });
+}
+
+void hedging_rejects_invalid_configuration() {
+    require_throws<std::invalid_argument>([] { HedgingClient client({-1ms}); });
+    HedgingClient client;
+    RetryOptions options;
+    ScriptedEndpoint endpoint({{0ms, {200, "unused"}}});
+    require_throws<std::invalid_argument>([&] { client.execute({}, options); });
+    require_throws<std::invalid_argument>([&] { client.execute({nullptr}, options); });
+    require_throws<std::invalid_argument>([&] { client.execute({&endpoint, &endpoint}, options); });
+    for (const auto invalid : {0ms, -1ms}) {
+        options.latency_budget = invalid;
+        require_throws<std::invalid_argument>([&] { client.execute({&endpoint}, options); });
+    }
+    require(endpoint.calls() == 0, "invalid hedging configuration sent a request");
+}
+
 } // namespace
 
 int main() {
@@ -833,6 +1039,17 @@ int main() {
         {"round-robin supports single replica", round_robin_supports_single_replica},
         {"round-robin rejects empty and null replicas", round_robin_rejects_empty_and_null_replicas},
         {"round-robin honors external cancellation", round_robin_honors_external_cancellation},
+        {"hedging returns first success without fanout", hedging_returns_first_success_without_fanout},
+        {"hedging keeps first request running", hedging_keeps_first_request_running},
+        {"hedging preserves success during worker cleanup", hedging_preserves_success_during_worker_cleanup},
+        {"hedging launches remaining replicas concurrently",
+         hedging_launches_all_remaining_replicas_concurrently},
+        {"hedging fans out immediately after early error", hedging_fans_out_immediately_after_early_error},
+        {"hedging returns when all replicas fail", hedging_returns_when_all_replicas_fail},
+        {"hedging enforces one overall deadline", hedging_enforces_one_overall_deadline},
+        {"hedging honors external cancellation", hedging_honors_external_cancellation},
+        {"hedging propagates worker exceptions", hedging_propagates_worker_exceptions},
+        {"hedging rejects invalid configuration", hedging_rejects_invalid_configuration},
     };
 
     int failures = 0;

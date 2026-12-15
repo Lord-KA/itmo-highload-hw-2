@@ -44,7 +44,12 @@ struct Cancelled {
     std::size_t attempts;
 };
 
-using Result = std::variant<Response, RetryError, Cancelled>;
+struct AllReplicasFailed {
+    std::size_t attempts;
+    std::optional<Response> last_response;
+};
+
+using Result = std::variant<Response, RetryError, Cancelled, AllReplicasFailed>;
 
 struct RetryAgain {
     bool needs_backoff;

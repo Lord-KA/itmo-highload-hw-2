@@ -1,6 +1,6 @@
 # Stateless endpoint and resilience clients
 
-C++20 implementation of the preparatory endpoint API and Parts 1 through 3 of the assignment.
+C++20 implementation of the preparatory endpoint API and Parts 1 through 4 of the assignment.
 The endpoint is an in-process simulation; no HTTP server or external libraries are
 required.
 
@@ -72,9 +72,9 @@ Backoff waits and endpoint selection remain in the outer strategy.
   assignment. Backoff retries use the delays described below.
 
 Timeout is a client-side outcome, rather than a server status code. The result is
-`std::variant<Response, RetryError, Cancelled>`: success preserves the 2xx payload;
+`std::variant<Response, RetryError, Cancelled, AllReplicasFailed>`: success preserves the 2xx payload;
 an error identifies the exhausted budget, attempt count, and last attempt's
-response, if any. Observed external cancellation returns `Cancelled{attempts}` and
+response, if any. Cancellation observed while waiting returns `Cancelled{attempts}` and
 does not consume a timeout budget. A pre-cancelled call sends no subrequests.
 
 A successful response received within its attempt deadline is accepted even if
@@ -103,8 +103,8 @@ exhaustion. The implementation uses deterministic delays without jitter.
 
 ## Round-robin
 
-`IMultiClient` and `RoundRobinClient` are defined in
-`include/resilience/round_robin_client.hpp`. Their `execute` method accepts a
+`IMultiClient` is defined in `include/resilience/multi_client.hpp` and
+`RoundRobinClient` in `include/resilience/round_robin_client.hpp`. Their `execute` method accepts a
 `const std::vector<IEndpoint*>&`, the same retry options, and an optional stop
 token. Endpoint pointers are borrowed and must remain valid throughout the call.
 Empty lists or null pointers throw `std::invalid_argument` before any subrequest.
@@ -116,7 +116,41 @@ remaining attempt and error budgets and the original deadline. A final success, 
 error, or cancellation ends the whole request. A single-replica list works as an
 ordinary retry client.
 
+## Hedging
+
+`HedgingClient` implements `IMultiClient`. Construct it with
+`HedgingOptions{hedging_delay}`; the default delay is 50ms. Zero launches the
+remaining replicas immediately, and negative delays throw `std::invalid_argument`.
+The endpoint list must be nonempty and contain distinct non-null pointers.
+
+The first worker starts immediately. At the hedge time, all remaining workers
+start concurrently while the first keeps running. An early error from the first
+replica triggers immediate fanout, as selected for this implementation. Every
+replica receives at most one attempt. A mutex protects the winning response,
+completion/error counters, and exception state. Workers publish their results
+under that mutex and notify a condition variable so the coordinator can observe
+any success or completion without polling futures.
+
+Each worker calls `execute_attempt` with its own mutable options and metadata.
+Only `RetryOptions::latency_budget` applies to hedging; attempt/error limits and
+the configured per-attempt timeout are ignored. Each branch is configured for one
+attempt allowed to run until the same absolute deadline, so later launches use
+only the time remaining for the logical request.
+
+The first published success wins. The selected early-failure policy returns
+`AllReplicasFailed{attempts, last_response}` as soon as every replica has failed;
+this is distinct from `RetryError{ExhaustedBudget::latency, ...}` when the deadline
+expires while attempts are outstanding. In particular, this policy adds an early
+failure condition to the assignment's latency-only failure rule.
+
+On success, failure, timeout, or external cancellation, all outstanding workers
+receive stop requests and are joined before shared state is destroyed. An
+accepted timely success survives cleanup crossing the deadline. External caller
+cancellation returns `Cancelled`; unexpected worker exceptions propagate after
+cleanup unless a winner has already been published.
+
 The tests cover the endpoint, the one-attempt default configuration, retries after
 each failure category, independent budgets, total and per-attempt deadlines,
 cancellation of attempts and retry delays, exponential growth and its cap, and
-round-robin order and shared budgets, including invalid configurations.
+round-robin order and shared budgets, hedging fanout and winner races, early
+failure, deadline cleanup, and invalid configurations.
