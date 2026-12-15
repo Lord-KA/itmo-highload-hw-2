@@ -5,12 +5,16 @@
 #include "resilience/retry_client.hpp"
 #include "resilience/round_robin_client.hpp"
 #include "resilience/scripted_endpoint.hpp"
+#include "resilience/weighted_round_robin_client.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <future>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -999,6 +1003,294 @@ void hedging_rejects_invalid_configuration() {
     require(endpoint.calls() == 0, "invalid hedging configuration sent a request");
 }
 
+struct ReplicaPattern {
+    ReplicaPattern(int id, std::vector<Step> steps) : id(id), steps(std::move(steps)) {}
+
+    const int id;
+    const std::vector<Step> steps;
+    std::atomic<std::size_t> calls{0};
+};
+
+class PatternEndpoint final : public IEndpoint {
+public:
+    explicit PatternEndpoint(ReplicaPattern& pattern) : pattern_(pattern) {}
+
+    std::optional<Response> send(std::stop_token stop) override {
+        const auto call = pattern_.calls.fetch_add(1);
+        auto step = pattern_.steps[call % pattern_.steps.size()];
+        step.response.body = std::to_string(pattern_.id);
+        ScriptedEndpoint endpoint({std::move(step)});
+        return endpoint.send(stop);
+    }
+
+private:
+    ReplicaPattern& pattern_;
+};
+
+// Every logical request gets fresh endpoint objects, while replica positions and
+// test patterns stay stable. The client must retain health without owning them.
+Result run_weighted_request(const WeightedRoundRobinClient& client,
+                            const std::vector<ReplicaPattern*>& patterns,
+                            const RetryOptions& options) {
+    std::vector<std::unique_ptr<PatternEndpoint>> transports;
+    std::vector<IEndpoint*> endpoints;
+    for (auto* pattern : patterns) {
+        transports.push_back(std::make_unique<PatternEndpoint>(*pattern));
+        endpoints.push_back(transports.back().get());
+    }
+    return client.execute(endpoints, options);
+}
+
+void weighted_round_robin_persists_equal_turns_across_requests() {
+    ReplicaPattern first(0, {{0ms, {200, ""}}});
+    ReplicaPattern second(1, {{0ms, {200, ""}}});
+    ReplicaPattern third(2, {{0ms, {200, ""}}});
+    WeightedRoundRobinClient client(3);
+    RetryOptions options;
+    options.max_attempts = 1;
+    for (int i = 0; i < 9; ++i) {
+        const auto result = run_weighted_request(client, {&first, &second, &third}, options);
+        require(std::get<Response>(result).body == std::to_string(i % 3),
+                "equal weights did not preserve rotation across logical requests");
+    }
+    require(first.calls == 3 && second.calls == 3 && third.calls == 3,
+            "equal replicas did not receive equal traffic");
+}
+
+void weighted_round_robin_distributes_traffic_by_health() {
+    ReplicaPattern first(0, {{0ms, {200, ""}}});
+    ReplicaPattern second(1, {{0ms, {400, ""}}, {0ms, {200, ""}},
+                              {0ms, {400, ""}}, {0ms, {200, ""}}});
+    ReplicaPattern third(2, {{0ms, {500, ""}}, {0ms, {500, ""}},
+                             {0ms, {500, ""}}, {0ms, {200, ""}}});
+    WeightedRoundRobinClient client(3, {4, 0.05});
+    RetryOptions options;
+    options.max_attempts = 1;
+    const std::vector<ReplicaPattern*> replicas{&first, &second, &third};
+    for (int i = 0; i < 200; ++i) {
+        run_weighted_request(client, replicas, options);
+    }
+    require(second.calls >= 4 && third.calls >= 4, "unreliable replicas were starved");
+    const auto first_before = first.calls.load();
+    const auto second_before = second.calls.load();
+    const auto third_before = third.calls.load();
+    // Once each four-attempt window is full, these periodic patterns keep their
+    // success rates exactly 1, 1/2, and 1/4 even as the windows advance.
+    for (int i = 0; i < 140; ++i) {
+        run_weighted_request(client, replicas, options);
+    }
+    const auto a = first.calls.load() - first_before;
+    const auto b = second.calls.load() - second_before;
+    const auto c = third.calls.load() - third_before;
+    require(a >= 79 && a <= 81 && b >= 39 && b <= 41 && c >= 19 && c <= 21,
+            "stable health weights did not produce a 4:2:1 traffic ratio");
+}
+
+void weighted_round_robin_evicts_old_failures_and_recovers() {
+    std::vector<Step> recovery(16, Step{0ms, {200, ""}});
+    recovery.front().response.status = 500;
+    ReplicaPattern first(0, std::move(recovery));
+    ReplicaPattern second(1, {{0ms, {200, ""}}});
+    WeightedRoundRobinClient client(2, {1, 0.25});
+    RetryOptions options;
+    options.max_attempts = 1;
+    require_error(run_weighted_request(client, {&first, &second}, options));
+    // The failed replica gets a probe, then its one-entry window forgets the
+    // failure. After the reserved turn, it returns to equal-weight scheduling.
+    for (const int expected : {1, 0, 1, 1, 1, 1, 0, 1, 0, 1}) {
+        const auto result = run_weighted_request(client, {&first, &second}, options);
+        require(std::get<Response>(result).body == std::to_string(expected),
+                "old failure was not evicted or recovered weight did not take effect");
+    }
+}
+
+void weighted_round_robin_reduces_failure_traffic_without_starvation() {
+    for (const auto& step : {Step{0ms, {400, ""}}, Step{0ms, {500, ""}},
+                             Step{std::nullopt, {}}}) {
+        ReplicaPattern first(0, {step});
+        ReplicaPattern second(1, {{0ms, {200, ""}}});
+        WeightedRoundRobinClient client(2, {1, 0.25});
+        RetryOptions options;
+        options.max_attempts = 1;
+        options.subrequest_latency_budget = 5ms;
+        for (int i = 0; i < 10; ++i) {
+            run_weighted_request(client, {&first, &second}, options);
+        }
+        require(first.calls == 3 && second.calls == 7,
+                "4xx, 5xx, or timeout did not reduce traffic while preserving probes");
+    }
+}
+
+void weighted_round_robin_handles_very_small_weights() {
+    ReplicaPattern first(0, {{0ms, {500, ""}}});
+    ReplicaPattern second(1, {{0ms, {500, ""}}});
+    WeightedRoundRobinClient client(2, {1, 1e-308});
+    RetryOptions options;
+    options.max_attempts = 1;
+    for (int i = 0; i < 20; ++i) {
+        require_error(run_weighted_request(client, {&first, &second}, options));
+    }
+    require(first.calls == 10 && second.calls == 10,
+            "large scheduling scores overflowed or broke equal-weight rotation");
+}
+
+void weighted_round_robin_shares_request_budgets() {
+    const struct { std::size_t attempts; std::size_t failures; std::size_t expected; } cases[] = {
+        {3, 10, 3}, {10, 2, 2},
+    };
+    for (const auto& test : cases) {
+        ReplicaPattern first(0, {{0ms, {500, ""}}});
+        ReplicaPattern second(1, {{0ms, {500, ""}}});
+        WeightedRoundRobinClient client(2);
+        RetryOptions options;
+        options.max_attempts = test.attempts;
+        options.failures = test.failures;
+        require_error(run_weighted_request(client, {&first, &second}, options));
+        require(first.calls + second.calls == test.expected,
+                "weighted selection reset an attempt or error budget");
+    }
+
+    ReplicaPattern first(0, {{std::nullopt, {}}});
+    ReplicaPattern second(1, {{std::nullopt, {}}});
+    WeightedRoundRobinClient client(2);
+    RetryOptions options;
+    options.max_attempts = 10;
+    options.timeouts = 10;
+    options.latency_budget = 45ms;
+    options.subrequest_latency_budget = 30ms;
+    const auto start = Clock::now();
+    require_error(run_weighted_request(client, {&first, &second}, options));
+    const auto elapsed = Clock::now() - start;
+    require(elapsed >= 45ms && elapsed < 1s, "weighted selection reset the total deadline");
+    require(first.calls + second.calls <= 2, "request continued past its total deadline");
+}
+
+void weighted_round_robin_ignores_cancellation_for_health() {
+    class SignallingEndpoint final : public IEndpoint {
+    public:
+        std::promise<void> started;
+        ScriptedEndpoint endpoint{{{std::nullopt, {}}}};
+        std::optional<Response> send(std::stop_token stop) override {
+            started.set_value();
+            return endpoint.send(stop);
+        }
+    } hanging;
+    ScriptedEndpoint unused({{0ms, {200, "unused"}}});
+    WeightedRoundRobinClient client(2, {1, 0.25});
+    RetryOptions options;
+    options.max_attempts = 1;
+    options.latency_budget = 5s;
+    options.subrequest_latency_budget = 5s;
+    std::stop_source source;
+    source.request_stop();
+    require(std::holds_alternative<Cancelled>(
+                client.execute({&hanging, &unused}, options, source.get_token())),
+            "pre-cancelled weighted client started work");
+    require(hanging.endpoint.calls() == 0 && unused.calls() == 0,
+            "pre-cancelled weighted client sent a request");
+
+    auto started = hanging.started.get_future();
+    std::promise<Result> promise;
+    auto future = promise.get_future();
+    std::jthread caller([&](std::stop_token stop) {
+        promise.set_value(client.execute({&hanging, &unused}, options, stop));
+    });
+    require(started.wait_for(1s) == std::future_status::ready, "weighted request never started");
+    caller.request_stop();
+    require(future.wait_for(1s) == std::future_status::ready, "weighted cancellation blocked");
+    require(std::holds_alternative<Cancelled>(future.get()), "expected cancellation");
+
+    ReplicaPattern first(0, {{0ms, {200, ""}}});
+    ReplicaPattern second(1, {{0ms, {200, ""}}});
+    for (const int expected : {1, 0, 1, 0}) {
+        const auto result = run_weighted_request(client, {&first, &second}, options);
+        require(std::get<Response>(result).body == std::to_string(expected),
+                "cancellation penalized replica health or consumed a skipped turn");
+    }
+}
+
+void weighted_round_robin_ignores_unexpected_exceptions_for_health() {
+    class ThrowingEndpoint final : public IEndpoint {
+        std::optional<Response> send(std::stop_token) override {
+            throw std::runtime_error("unexpected endpoint error");
+        }
+    } failing;
+    ScriptedEndpoint unused({{0ms, {200, "unused"}}});
+    WeightedRoundRobinClient client(2, {1, 0.25});
+    RetryOptions options;
+    options.max_attempts = 1;
+    require_throws<std::runtime_error>([&] { client.execute({&failing, &unused}, options); });
+    ReplicaPattern first(0, {{0ms, {200, ""}}});
+    ReplicaPattern second(1, {{0ms, {200, ""}}});
+    for (const int expected : {1, 0, 1, 0}) {
+        const auto result = run_weighted_request(client, {&first, &second}, options);
+        require(std::get<Response>(result).body == std::to_string(expected),
+                "unexpected exception was recorded as a server failure");
+    }
+}
+
+void weighted_round_robin_allows_concurrent_requests() {
+    struct Gate {
+        std::mutex mutex;
+        std::condition_variable_any wake;
+        std::size_t entered = 0;
+    } gate;
+    class GateEndpoint final : public IEndpoint {
+    public:
+        GateEndpoint(Gate& gate, int id) : gate_(gate), id_(id) {}
+        std::optional<Response> send(std::stop_token stop) override {
+            std::unique_lock lock(gate_.mutex);
+            ++gate_.entered;
+            gate_.wake.notify_all();
+            gate_.wake.wait(lock, stop, [&] { return gate_.entered == 2; });
+            if (stop.stop_requested()) {
+                return std::nullopt;
+            }
+            return Response{200, std::to_string(id_)};
+        }
+    private:
+        Gate& gate_;
+        const int id_;
+    } a1(gate, 0), b1(gate, 1), a2(gate, 0), b2(gate, 1);
+
+    WeightedRoundRobinClient client(2);
+    RetryOptions options;
+    options.max_attempts = 1;
+    options.latency_budget = 500ms;
+    options.subrequest_latency_budget = 500ms;
+    std::promise<Result> p1, p2;
+    auto f1 = p1.get_future();
+    auto f2 = p2.get_future();
+    std::jthread first([&] { p1.set_value(client.execute({&a1, &b1}, options)); });
+    std::jthread second([&] { p2.set_value(client.execute({&a2, &b2}, options)); });
+    require(f1.wait_for(1s) == std::future_status::ready &&
+                f2.wait_for(1s) == std::future_status::ready, "concurrent weighted requests blocked");
+    const auto r1 = f1.get();
+    const auto r2 = f2.get();
+    require(std::holds_alternative<Response>(r1) && std::holds_alternative<Response>(r2),
+            "scheduler held its mutex during endpoint calls");
+    require(std::get<Response>(r1).body != std::get<Response>(r2).body,
+            "concurrent calls lost a scheduling update");
+}
+
+void weighted_round_robin_rejects_invalid_configuration() {
+    require_throws<std::invalid_argument>([] { WeightedRoundRobinClient client(0); });
+    require_throws<std::invalid_argument>([] { WeightedRoundRobinClient client(1, {0, 0.1}); });
+    for (const double weight : {0.0, -0.1, 1.1, 1e-320,
+                                std::numeric_limits<double>::quiet_NaN(),
+                                std::numeric_limits<double>::infinity()}) {
+        require_throws<std::invalid_argument>([&] { WeightedRoundRobinClient client(1, {1, weight}); });
+    }
+    WeightedRoundRobinClient client(2);
+    ScriptedEndpoint endpoint({{0ms, {200, "unused"}}});
+    RetryOptions options;
+    require_throws<std::invalid_argument>([&] { client.execute({}, options); });
+    require_throws<std::invalid_argument>([&] { client.execute({&endpoint}, options); });
+    require_throws<std::invalid_argument>([&] { client.execute({&endpoint, nullptr}, options); });
+    require_throws<std::invalid_argument>([&] { client.execute({&endpoint, &endpoint}, options); });
+    require(endpoint.calls() == 0, "invalid replica pool sent a request");
+}
+
 } // namespace
 
 int main() {
@@ -1062,6 +1354,16 @@ int main() {
         {"hedging honors external cancellation", hedging_honors_external_cancellation},
         {"hedging propagates worker exceptions", hedging_propagates_worker_exceptions},
         {"hedging rejects invalid configuration", hedging_rejects_invalid_configuration},
+        {"weighted round-robin persists equal turns", weighted_round_robin_persists_equal_turns_across_requests},
+        {"weighted round-robin distributes traffic by health", weighted_round_robin_distributes_traffic_by_health},
+        {"weighted round-robin evicts old failures", weighted_round_robin_evicts_old_failures_and_recovers},
+        {"weighted round-robin preserves probes", weighted_round_robin_reduces_failure_traffic_without_starvation},
+        {"weighted round-robin handles small weights", weighted_round_robin_handles_very_small_weights},
+        {"weighted round-robin shares budgets", weighted_round_robin_shares_request_budgets},
+        {"weighted round-robin ignores cancellation for health", weighted_round_robin_ignores_cancellation_for_health},
+        {"weighted round-robin ignores unexpected exceptions", weighted_round_robin_ignores_unexpected_exceptions_for_health},
+        {"weighted round-robin allows concurrency", weighted_round_robin_allows_concurrent_requests},
+        {"weighted round-robin rejects invalid configuration", weighted_round_robin_rejects_invalid_configuration},
     };
 
     int failures = 0;

@@ -41,6 +41,11 @@
   },
   {
     "directory": "/home/user/Documents/ITMO/highload/hw2",
+    "arguments": ["g++", "-std=c++20", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread", "-Iinclude", "-c", "src/weighted_round_robin_client.cpp"],
+    "file": "/home/user/Documents/ITMO/highload/hw2/src/weighted_round_robin_client.cpp"
+  },
+  {
+    "directory": "/home/user/Documents/ITMO/highload/hw2",
     "arguments": ["g++", "-std=c++20", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread", "-Iinclude", "-c", "tests/tests.cpp"],
     "file": "/home/user/Documents/ITMO/highload/hw2/tests/tests.cpp"
   }
