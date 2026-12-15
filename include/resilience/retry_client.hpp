@@ -1,20 +1,12 @@
 #pragma once
 
-#include "resilience/retry_attempt.hpp"
+#include "resilience/client.hpp"
 
 #include <chrono>
 #include <cstddef>
 #include <stop_token>
 
 namespace resilience {
-
-class IClient {
-public:
-    virtual ~IClient() = default;
-
-    virtual Result execute(IEndpoint& endpoint, const RetryOptions& options,
-                           std::stop_token stop = {}) const = 0;
-};
 
 class RetryClient : public IClient {
 public:

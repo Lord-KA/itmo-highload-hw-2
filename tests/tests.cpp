@@ -1,4 +1,5 @@
 #include "resilience/detail/attempt.hpp"
+#include "resilience/default_client.hpp"
 #include "resilience/exponential_backoff_client.hpp"
 #include "resilience/hedging_client.hpp"
 #include "resilience/retry_client.hpp"
@@ -138,9 +139,11 @@ void endpoint_rejects_bad_scripts() {
 void default_returns_first_success() {
     ScriptedEndpoint endpoint({{0ms, {201, "payload"}}, {0ms, {500, "unused"}}});
     RetryOptions options;
-    options.max_attempts = 1;
+    options.max_attempts = 5;
 
-    const auto result = RetryClient{}.execute(endpoint, options);
+    DefaultClient client;
+    const IClient& base = client;
+    const auto result = base.execute(endpoint, options);
     const auto* response = std::get_if<Response>(&result);
     require(response && response->status == 201 && response->body == "payload",
             "successful payload was not returned");
@@ -180,11 +183,12 @@ void default_does_not_retry_errors() {
     for (const int status : {400, 500}) {
         ScriptedEndpoint endpoint({{0ms, {status, "error"}}, {0ms, {200, "unused"}}});
         RetryOptions options;
-        options.max_attempts = 1;
+        options.max_attempts = 5;
 
-        const auto result = RetryClient{}.execute(endpoint, options);
+        const auto result = DefaultClient{}.execute(endpoint, options);
         require_error(result);
         require(endpoint.calls() == 1, "default strategy retried an error");
+        require(options.max_attempts == 5, "default strategy changed the caller's options");
     }
 }
 
@@ -196,7 +200,7 @@ void default_enforces_total_deadline() {
     options.subrequest_latency_budget = 1s;
 
     const auto start = Clock::now();
-    const auto result = RetryClient{}.execute(endpoint, options);
+    const auto result = DefaultClient{}.execute(endpoint, options);
     const auto elapsed = Clock::now() - start;
     require_error(result);
     require(elapsed >= 30ms && elapsed < 1s, "total deadline was not enforced");
@@ -209,10 +213,38 @@ void default_cancels_slow_response() {
     options.subrequest_latency_budget = 10ms;
 
     const auto start = Clock::now();
-    const auto result = RetryClient{}.execute(endpoint, options);
+    const auto result = DefaultClient{}.execute(endpoint, options);
     const auto elapsed = Clock::now() - start;
     require_error(result);
     require(elapsed >= 10ms && elapsed < 1s, "slow request was not cancelled promptly");
+}
+
+void default_honors_external_cancellation() {
+    class SignallingEndpoint final : public IEndpoint {
+    public:
+        std::promise<void> started;
+        ScriptedEndpoint endpoint{{{std::nullopt, {}}}};
+
+        std::optional<Response> send(std::stop_token stop) override {
+            started.set_value();
+            return endpoint.send(stop);
+        }
+    } endpoint;
+    auto started = endpoint.started.get_future();
+    RetryOptions options;
+    options.latency_budget = 5s;
+    options.subrequest_latency_budget = 5s;
+    std::promise<Result> promise;
+    auto future = promise.get_future();
+    std::jthread caller([&](std::stop_token stop) {
+        promise.set_value(DefaultClient{}.execute(endpoint, options, stop));
+    });
+    require(started.wait_for(1s) == std::future_status::ready, "default request never started");
+    caller.request_stop();
+    require(future.wait_for(1s) == std::future_status::ready,
+            "default request did not honor cancellation");
+    require(std::holds_alternative<Cancelled>(future.get()), "expected cancellation");
+    require(endpoint.endpoint.calls() == 1, "default request retried after cancellation");
 }
 
 void retries_recover_from_mixed_errors() {
@@ -320,6 +352,7 @@ void retries_reject_zero_attempt_budget() {
     RetryOptions options;
     options.max_attempts = 0;
     require_throws<std::invalid_argument>([&] { RetryClient{}.execute(endpoint, options); });
+    require_throws<std::invalid_argument>([&] { DefaultClient{}.execute(endpoint, options); });
     require(endpoint.calls() == 0, "invalid attempt budget sent a request");
 }
 
@@ -350,6 +383,9 @@ void retries_reject_invalid_latencies() {
         require_throws<std::invalid_argument>([&] {
             RetryClient{}.execute(endpoint, options);
         });
+        require_throws<std::invalid_argument>([&] {
+            DefaultClient{}.execute(endpoint, options);
+        });
     }
 
     options.latency_budget = 1s;
@@ -357,6 +393,9 @@ void retries_reject_invalid_latencies() {
         options.subrequest_latency_budget = invalid;
         require_throws<std::invalid_argument>([&] {
             RetryClient{}.execute(endpoint, options);
+        });
+        require_throws<std::invalid_argument>([&] {
+            DefaultClient{}.execute(endpoint, options);
         });
     }
     require(endpoint.calls() == 0, "invalid options sent a request");
@@ -417,7 +456,8 @@ void clients_honor_preexisting_cancellation() {
     source.request_stop();
     RetryClient retry;
     ExponentialBackoffClient backoff;
-    const IClient* clients[] = {&retry, &backoff};
+    DefaultClient default_client;
+    const IClient* clients[] = {&retry, &backoff, &default_client};
     for (const auto* client : clients) {
         const auto result = client->execute(endpoint, RetryOptions{}, source.get_token());
         const auto* cancelled = std::get_if<Cancelled>(&result);
@@ -976,6 +1016,7 @@ int main() {
         {"default does not retry errors", default_does_not_retry_errors},
         {"default enforces total deadline", default_enforces_total_deadline},
         {"default cancels slow response", default_cancels_slow_response},
+        {"default honors external cancellation", default_honors_external_cancellation},
         {"retries recover from mixed errors", retries_recover_from_mixed_errors},
         {"retries stop at response error budgets", retries_stop_at_response_error_budgets},
         {"retries recover after timeout", retries_recover_after_timeout},
