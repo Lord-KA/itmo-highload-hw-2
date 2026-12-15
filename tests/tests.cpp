@@ -41,11 +41,8 @@ void require_throws(Function function) {
     throw std::runtime_error("expected exception was not thrown");
 }
 
-void require_error(const Result& result, ExhaustedBudget budget, std::size_t attempts) {
-    const auto* error = std::get_if<RetryError>(&result);
-    require(error != nullptr, "expected a retry error");
-    require(error->budget == budget, "wrong exhausted budget");
-    require(error->attempts == attempts, "wrong attempt count");
+void require_error(const Result& result) {
+    require(std::holds_alternative<RequestFailed>(result), "expected request failure");
 }
 
 // Used only for sequential attempts; timestamps are read after execute joins them.
@@ -186,11 +183,7 @@ void default_does_not_retry_errors() {
         options.max_attempts = 1;
 
         const auto result = RetryClient{}.execute(endpoint, options);
-        require_error(result, ExhaustedBudget::attempts, 1);
-        const auto& error = std::get<RetryError>(result);
-        require(error.last_response && error.last_response->status == status &&
-                    error.last_response->body == "error",
-                "last error response was not preserved");
+        require_error(result);
         require(endpoint.calls() == 1, "default strategy retried an error");
     }
 }
@@ -205,10 +198,8 @@ void default_enforces_total_deadline() {
     const auto start = Clock::now();
     const auto result = RetryClient{}.execute(endpoint, options);
     const auto elapsed = Clock::now() - start;
-    require_error(result, ExhaustedBudget::latency, 1);
+    require_error(result);
     require(elapsed >= 30ms && elapsed < 1s, "total deadline was not enforced");
-    require(!std::get<RetryError>(result).last_response,
-            "hanging request unexpectedly produced a response");
 }
 
 void default_cancels_slow_response() {
@@ -220,9 +211,8 @@ void default_cancels_slow_response() {
     const auto start = Clock::now();
     const auto result = RetryClient{}.execute(endpoint, options);
     const auto elapsed = Clock::now() - start;
-    require_error(result, ExhaustedBudget::attempts, 1);
+    require_error(result);
     require(elapsed >= 10ms && elapsed < 1s, "slow request was not cancelled promptly");
-    require(!std::get<RetryError>(result).last_response, "late response was accepted");
 }
 
 void retries_recover_from_mixed_errors() {
@@ -253,13 +243,8 @@ void retries_stop_at_response_error_budgets() {
         options.failures = 2;
 
         const auto result = RetryClient{}.execute(endpoint, options);
-        const auto budget = status == 400 ? ExhaustedBudget::fast_errors
-                                         : ExhaustedBudget::failures;
-        require_error(result, budget, 2);
+        require_error(result);
         require(endpoint.calls() == 2, "request sent after error budget exhaustion");
-        const auto& error = std::get<RetryError>(result);
-        require(error.last_response && error.last_response->body == "second",
-                "wrong last error response");
     }
 }
 
@@ -288,10 +273,8 @@ void retries_stop_at_timeout_budget() {
     options.timeouts = 2;
 
     const auto result = RetryClient{}.execute(endpoint, options);
-    require_error(result, ExhaustedBudget::timeouts, 2);
+    require_error(result);
     require(endpoint.calls() == 2, "timeout budget was exceeded");
-    require(!std::get<RetryError>(result).last_response,
-            "timeout retained a response");
 }
 
 void retries_stop_at_attempt_budget() {
@@ -304,7 +287,7 @@ void retries_stop_at_attempt_budget() {
     options.max_attempts = 2;
 
     const auto result = RetryClient{}.execute(endpoint, options);
-    require_error(result, ExhaustedBudget::attempts, 2);
+    require_error(result);
     require(endpoint.calls() == 2, "attempt limit did not include the first call");
 }
 
@@ -324,8 +307,8 @@ void retries_share_total_deadline() {
     const auto start = Clock::now();
     const auto result = RetryClient{}.execute(endpoint, options);
     const auto elapsed = Clock::now() - start;
-    const auto* error = std::get_if<RetryError>(&result);
-    require(error && error->budget == ExhaustedBudget::latency,
+    const auto* error = std::get_if<RequestFailed>(&result);
+    require(error != nullptr,
             "retries did not share the total latency budget");
     require(endpoint.calls() >= 1 && endpoint.calls() <= 2,
             "new attempt started after the total deadline");
@@ -347,9 +330,7 @@ void zero_error_budgets_stop_on_first_error() {
         options.fast_errors = 0;
         options.failures = 0;
 
-        const auto budget = status == 400 ? ExhaustedBudget::fast_errors
-                                         : ExhaustedBudget::failures;
-        require_error(RetryClient{}.execute(endpoint, options), budget, 1);
+        require_error(RetryClient{}.execute(endpoint, options));
         require(endpoint.calls() == 1, "zero error budget allowed a retry");
     }
 
@@ -357,7 +338,7 @@ void zero_error_budgets_stop_on_first_error() {
     RetryOptions options;
     options.timeouts = 0;
     options.subrequest_latency_budget = 10ms;
-    require_error(RetryClient{}.execute(endpoint, options), ExhaustedBudget::timeouts, 1);
+    require_error(RetryClient{}.execute(endpoint, options));
     require(endpoint.calls() == 1, "zero timeout budget allowed a retry");
 }
 
@@ -440,7 +421,7 @@ void clients_honor_preexisting_cancellation() {
     for (const auto* client : clients) {
         const auto result = client->execute(endpoint, RetryOptions{}, source.get_token());
         const auto* cancelled = std::get_if<Cancelled>(&result);
-        require(cancelled && cancelled->attempts == 0, "pre-cancelled client started work");
+        require(cancelled != nullptr, "pre-cancelled client started work");
     }
     require(endpoint.calls() == 0, "pre-cancelled client called the endpoint");
 }
@@ -506,25 +487,20 @@ void backoff_retries_fast_errors_immediately() {
 
 void backoff_checks_budgets_before_waiting() {
     ExponentialBackoffClient client({5s, 5s});
-    for (const auto budget : {ExhaustedBudget::attempts, ExhaustedBudget::failures,
-                              ExhaustedBudget::timeouts}) {
-        const Step first = budget == ExhaustedBudget::timeouts
-                               ? Step{std::nullopt, {}}
-                               : Step{0ms, {500, "failure"}};
+    const RetryOptions cases[] = {
+        {.max_attempts = 1, .latency_budget = 100ms, .subrequest_latency_budget = 10ms},
+        {.failures = 1, .latency_budget = 100ms, .subrequest_latency_budget = 10ms},
+        {.timeouts = 1, .latency_budget = 100ms, .subrequest_latency_budget = 10ms},
+    };
+    for (const auto& options : cases) {
+        const Step first = options.timeouts == 1 ? Step{std::nullopt, {}}
+                                                : Step{0ms, {500, "failure"}};
         ScriptedEndpoint endpoint({first, {0ms, {200, "unused"}}});
-        RetryOptions options;
-        options.latency_budget = 100ms;
-        options.subrequest_latency_budget = 10ms;
-        if (budget == ExhaustedBudget::attempts) {
-            options.max_attempts = 1;
-        } else if (budget == ExhaustedBudget::failures) {
-            options.failures = 1;
-        } else {
-            options.timeouts = 1;
-        }
-
-        require_error(client.execute(endpoint, options), budget, 1);
+        const auto start = Clock::now();
+        require_error(client.execute(endpoint, options));
         require(endpoint.calls() == 1, "exhausted budget allowed another attempt");
+        require(Clock::now() - start < options.latency_budget,
+                "client waited after its attempt or error budget was exhausted");
     }
 }
 
@@ -538,7 +514,7 @@ void backoff_waits_within_total_deadline() {
         const auto start = Clock::now();
         const auto result = client.execute(endpoint, options);
         const auto elapsed = Clock::now() - start;
-        require_error(result, ExhaustedBudget::latency, 1);
+        require_error(result);
         require(endpoint.calls() == 1, "backoff sent a request after the total deadline");
         require(elapsed >= 20ms && elapsed < 1s, "backoff exceeded the total latency budget");
     }
@@ -571,7 +547,7 @@ void retry_delays_honor_external_cancellation() {
             "retry delay did not honor cancellation");
     const auto result = future.get();
     const auto* cancelled = std::get_if<Cancelled>(&result);
-    require(cancelled && cancelled->attempts == 1, "retry cancellation reported wrong outcome");
+    require(cancelled != nullptr, "retry cancellation reported wrong outcome");
     require(endpoint.calls() == 1, "cancelled retry delay sent another request");
 }
 
@@ -589,18 +565,16 @@ void retry_step_distinguishes_retry_from_final_result() {
     const RetryOptions options;
     const auto deadline = make_request_deadline(options);
     RetryOptions remaining = options;
-    std::size_t attempts = 0;
-    std::optional<Response> last_response;
 
-    const auto slow_step = execute_attempt(failure, remaining, deadline, attempts, last_response);
+    const auto slow_step = execute_attempt(failure, remaining, deadline);
     require(std::get<RetryAgain>(slow_step).needs_backoff, "5xx did not permit backoff");
-    const auto fast_step = execute_attempt(fast_error, remaining, deadline, attempts, last_response);
+    const auto fast_step = execute_attempt(fast_error, remaining, deadline);
     require(!std::get<RetryAgain>(fast_step).needs_backoff, "4xx incorrectly requested backoff");
-    const auto final_step = execute_attempt(success, remaining, deadline, attempts, last_response);
+    const auto final_step = execute_attempt(success, remaining, deadline);
     const auto& result = std::get<Result>(final_step);
     const auto* response = std::get_if<Response>(&result);
     require(response && response->body == "recovered", "step did not return final success");
-    require(attempts == 3 && remaining.max_attempts == 0,
+    require(remaining.max_attempts == 0,
             "attempts were not shared across calls");
     require(remaining.failures == 2 && remaining.fast_errors == 2 && remaining.timeouts == 3,
             "matching error counters were not consumed independently");
@@ -616,21 +590,19 @@ void retry_step_checks_deadline_and_cancellation_before_sending() {
     RetryOptions options;
     options.latency_budget = 5ms;
     RetryOptions remaining = options;
-    std::size_t attempts = 0;
-    std::optional<Response> last_response;
     const auto expired_deadline = make_request_deadline(options);
     std::this_thread::sleep_until(expired_deadline);
     const auto expired_step =
-        execute_attempt(endpoint, remaining, expired_deadline, attempts, last_response);
-    require_error(std::get<Result>(expired_step), ExhaustedBudget::latency, 0);
+        execute_attempt(endpoint, remaining, expired_deadline);
+    require_error(std::get<Result>(expired_step));
 
     const auto deadline = make_request_deadline(options);
     std::stop_source source;
     source.request_stop();
     const auto cancelled_step =
-        execute_attempt(endpoint, remaining, deadline, attempts, last_response, source.get_token());
+        execute_attempt(endpoint, remaining, deadline, source.get_token());
     const auto* result = std::get_if<Cancelled>(&std::get<Result>(cancelled_step));
-    require(result && result->attempts == 0, "step did not return preexisting cancellation");
+    require(result != nullptr, "step did not return preexisting cancellation");
     require(endpoint.calls() == 0, "expired or cancelled step sent a subrequest");
 }
 
@@ -640,16 +612,14 @@ void mutable_retry_options_copy_is_independent() {
     options.subrequest_latency_budget = 10ms;
     const auto deadline = make_request_deadline(options);
     RetryOptions remaining = options;
-    std::size_t attempts = 0;
-    std::optional<Response> last_response;
 
     // Changing the caller's options must not change this request's timeout.
     options.subrequest_latency_budget = 5s;
     ScriptedEndpoint endpoint({{5s, {200, "too late"}}});
     const auto start = Clock::now();
-    const auto step = execute_attempt(endpoint, remaining, deadline, attempts, last_response);
+    const auto step = execute_attempt(endpoint, remaining, deadline);
     const auto elapsed = Clock::now() - start;
-    require_error(std::get<Result>(step), ExhaustedBudget::attempts, 1);
+    require_error(std::get<Result>(step));
     require(elapsed >= 10ms && elapsed < 500ms,
             "caller configuration changes affected the active request");
 }
@@ -680,20 +650,17 @@ void round_robin_shares_attempt_limit() {
     options.failures = 10;
 
     const auto result = RoundRobinClient{}.execute({&first, &second}, options);
-    require_error(result, ExhaustedBudget::attempts, 3);
+    require_error(result);
     require(order == std::vector<int>({0, 1, 0}), "attempt limit restarted on another replica");
-    const auto& error = std::get<RetryError>(result);
-    require(error.last_response && error.last_response->body == "last",
-            "last replica response was not preserved");
 }
 
 void round_robin_shares_error_budgets() {
-    for (const auto exhausted : {ExhaustedBudget::fast_errors, ExhaustedBudget::failures,
-                                 ExhaustedBudget::timeouts}) {
-        const Step step = exhausted == ExhaustedBudget::timeouts
-                              ? Step{std::nullopt, {}}
-                              : Step{0ms, {exhausted == ExhaustedBudget::fast_errors ? 400 : 500,
-                                           "error"}};
+    const Step cases[] = {
+        {0ms, {400, "fast error"}},
+        {0ms, {500, "failure"}},
+        {std::nullopt, {}},
+    };
+    for (const auto& step : cases) {
         std::vector<int> order;
         OrderedEndpoint first(0, order, {step, {0ms, {200, "unused"}}});
         OrderedEndpoint second(1, order, {step, {0ms, {200, "unused"}}});
@@ -704,8 +671,7 @@ void round_robin_shares_error_budgets() {
         options.timeouts = 2;
         options.subrequest_latency_budget = 10ms;
 
-        const auto result = RoundRobinClient{}.execute({&first, &second}, options);
-        require_error(result, exhausted, 2);
+        require_error(RoundRobinClient{}.execute({&first, &second}, options));
         require(order == std::vector<int>({0, 1}), "error budget restarted on another replica");
     }
 }
@@ -723,7 +689,7 @@ void round_robin_shares_total_deadline() {
     const auto start = Clock::now();
     const auto result = RoundRobinClient{}.execute({&first, &second}, options);
     const auto elapsed = Clock::now() - start;
-    require_error(result, ExhaustedBudget::latency, order.size());
+    require_error(result);
     require(order == std::vector<int>({0}) || order == std::vector<int>({0, 1}),
             "round-robin restarted the total deadline");
     require(elapsed >= 45ms && elapsed < 1s, "round-robin exceeded its total latency budget");
@@ -767,7 +733,9 @@ void round_robin_honors_external_cancellation() {
     std::stop_source source;
     source.request_stop();
     const auto pre_cancelled = client.execute(endpoints, options, source.get_token());
-    require(std::get<Cancelled>(pre_cancelled).attempts == 0, "pre-cancelled call started work");
+    require(std::holds_alternative<Cancelled>(pre_cancelled), "pre-cancelled call started work");
+    require(first.endpoint.calls() == 0 && second.calls() == 0,
+            "pre-cancelled round-robin sent a request");
 
     auto started = first.started.get_future();
     std::promise<Result> promise;
@@ -780,7 +748,7 @@ void round_robin_honors_external_cancellation() {
     require(future.wait_for(1s) == std::future_status::ready,
             "round-robin did not honor cancellation");
     const auto result = future.get();
-    require(std::get<Cancelled>(result).attempts == 1, "cancellation reported wrong attempt count");
+    require(std::holds_alternative<Cancelled>(result), "expected cancellation");
     require(first.endpoint.calls() == 1 && second.calls() == 0,
             "cancelled request advanced to another replica");
 }
@@ -896,9 +864,9 @@ void hedging_returns_when_all_replicas_fail() {
     HedgingClient client({5s});
     const auto start = Clock::now();
     const auto result = client.execute({&first, &second}, RetryOptions{});
-    const auto* error = std::get_if<AllReplicasFailed>(&result);
-    require(error && error->attempts == 2 && error->last_response,
-            "all failed replicas were not reported separately from timeout");
+    const auto* error = std::get_if<RequestFailed>(&result);
+    require(error != nullptr,
+            "all failed replicas did not report request failure");
     require(Clock::now() - start < 500ms, "all failed replicas waited until the deadline");
     require(first.calls() == 1 && second.calls() == 1, "failed replica was retried");
 }
@@ -913,8 +881,8 @@ void hedging_enforces_one_overall_deadline() {
         const auto start = Clock::now();
         const auto result = client.execute({&first, &second}, options);
         const auto elapsed = Clock::now() - start;
-        const auto* error = std::get_if<RetryError>(&result);
-        require(error && error->budget == ExhaustedBudget::latency,
+        const auto* error = std::get_if<RequestFailed>(&result);
+        require(error != nullptr,
                 "hanging replicas did not report latency exhaustion");
         require(elapsed >= 50ms && elapsed < 500ms, "replicas restarted the overall deadline");
         require(first.calls() == 1 && second.calls() <= 1, "hanging replica was retried");
@@ -941,8 +909,11 @@ void hedging_honors_external_cancellation() {
     options.latency_budget = 5s;
     std::stop_source source;
     source.request_stop();
-    require(std::get<Cancelled>(client.execute({&first, &second}, options, source.get_token()))
-                .attempts == 0, "pre-cancelled hedging started work");
+    require(std::holds_alternative<Cancelled>(
+                client.execute({&first, &second}, options, source.get_token())),
+            "pre-cancelled hedging started work");
+    require(first.endpoint.calls() == 0 && second.calls() == 0,
+            "pre-cancelled hedging sent a request");
 
     auto started = first.started.get_future();
     std::promise<Result> promise;
@@ -954,7 +925,7 @@ void hedging_honors_external_cancellation() {
     caller.request_stop();
     require(future.wait_for(1s) == std::future_status::ready, "hedging cancellation blocked");
     const auto result = future.get();
-    require(std::get<Cancelled>(result).attempts == 1, "wrong cancelled attempt count");
+    require(std::holds_alternative<Cancelled>(result), "expected cancellation");
     require(first.endpoint.calls() == 1 && second.calls() == 0,
             "cancellation launched extra hedges");
 }

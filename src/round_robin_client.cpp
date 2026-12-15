@@ -18,12 +18,9 @@ Result RoundRobinClient::execute(const std::vector<IEndpoint*>& endpoints,
 
     const auto deadline = make_request_deadline(options);
     RetryOptions remaining = options;
-    std::size_t attempts = 0;
-    std::optional<Response> last_response;
     std::size_t index = 0;
     while (true) {
-        auto step = execute_attempt(*endpoints[index], remaining, deadline,
-                                    attempts, last_response, stop);
+        auto step = execute_attempt(*endpoints[index], remaining, deadline, stop);
         if (auto* result = std::get_if<Result>(&step)) {
             return std::move(*result);
         }

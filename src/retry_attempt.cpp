@@ -2,6 +2,7 @@
 #include "resilience/detail/attempt.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -31,63 +32,57 @@ bool consume_error(std::size_t& remaining) {
 
 RetryStepResult execute_attempt(IEndpoint& endpoint, RetryOptions& remaining,
                                 detail::Clock::time_point request_deadline,
-                                std::size_t& attempts, std::optional<Response>& last_response,
                                 std::stop_token stop) {
-    const auto error = [&](ExhaustedBudget exhausted) -> RetryStepResult {
-        return Result{RetryError{exhausted, attempts, std::move(last_response)}};
-    };
-
     if (stop.stop_requested()) {
-        return Result{Cancelled{attempts}};
+        return Result{Cancelled{}};
     }
     const auto now = detail::Clock::now();
     if (now >= request_deadline) {
-        return error(ExhaustedBudget::latency);
+        return Result{RequestFailed{}};
     }
     if (remaining.max_attempts == 0) {
-        return error(ExhaustedBudget::attempts);
+        return Result{RequestFailed{}};
     }
 
     const auto deadline = std::min(
         request_deadline, detail::deadline_after(now, remaining.subrequest_latency_budget));
     --remaining.max_attempts;
-    ++attempts;
+    std::optional<Response> response;
     auto attempt = detail::send_until(endpoint, deadline, stop);
-    if (auto* response = std::get_if<Response>(&attempt)) {
-        last_response = std::move(*response);
+    if (auto* reply = std::get_if<Response>(&attempt)) {
+        response = std::move(*reply);
     } else {
-        last_response.reset();
         if (std::get<detail::AttemptFailure>(attempt) == detail::AttemptFailure::cancelled) {
-            return Result{Cancelled{attempts}};
+            return Result{Cancelled{}};
         }
     }
     // send_until accepted this response before cleanup. A later stop request
     // or deadline must not discard an already accepted successful response.
-    if (last_response && last_response->status >= 200 && last_response->status < 300) {
-        return Result{std::move(*last_response)};
+    if (response && response->status >= 200 && response->status < 300) {
+        return Result{std::move(*response)};
     }
     if (stop.stop_requested()) {
-        return Result{Cancelled{attempts}};
+        return Result{Cancelled{}};
     }
     if (detail::Clock::now() >= request_deadline) {
-        return error(ExhaustedBudget::latency);
+        return Result{RequestFailed{}};
     }
 
     bool needs_backoff = false;
-    if (!last_response) {
+    if (!response) {
         if (consume_error(remaining.timeouts)) {
-            return error(ExhaustedBudget::timeouts);
+            return Result{RequestFailed{}};
         }
         needs_backoff = true;
     } else {
-        const int status = last_response->status;
+        const int status = response->status;
         if (status >= 400 && status < 500) {
             if (consume_error(remaining.fast_errors)) {
-                return error(ExhaustedBudget::fast_errors);
+                return Result{RequestFailed{}};
             }
         } else if (status >= 500 && status < 600) {
             if (consume_error(remaining.failures)) {
-                return error(ExhaustedBudget::failures);
+                return Result{RequestFailed{}};
             }
             needs_backoff = true;
         } else {
@@ -96,7 +91,7 @@ RetryStepResult execute_attempt(IEndpoint& endpoint, RetryOptions& remaining,
     }
 
     if (remaining.max_attempts == 0) {
-        return error(ExhaustedBudget::attempts);
+        return Result{RequestFailed{}};
     }
     return RetryAgain{needs_backoff};
 }

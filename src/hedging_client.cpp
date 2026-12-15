@@ -17,19 +17,15 @@ struct SharedState {
     std::mutex mutex;
     std::condition_variable_any wake;
     std::optional<Response> winner;
-    std::optional<Response> last_response;
     std::exception_ptr exception;
-    std::optional<detail::Clock::time_point> all_failed_at;
-    std::size_t completed = 0;
     std::size_t errors = 0;
-    std::size_t attempts = 0;
 };
 
 class Workers {
 public:
     Workers(SharedState& state, RetryOptions options, detail::Clock::time_point deadline,
             std::size_t capacity)
-        : state_(state), options_(options), deadline_(deadline), replicas_(capacity) {
+        : state_(state), options_(options), deadline_(deadline) {
         workers_.reserve(capacity);
     }
 
@@ -45,19 +41,15 @@ public:
             // Every branch may run until the common deadline. Retry counters
             // only classify its result; they never terminate the whole hedge.
             remaining.subrequest_latency_budget = options_.latency_budget;
-            std::size_t attempts = 0;
-            std::optional<Response> last_response;
             std::optional<Response> success;
             std::exception_ptr exception;
             bool failed = false;
             try {
-                auto step = execute_attempt(endpoint, remaining, deadline_, attempts,
-                                            last_response, stop);
+                auto step = execute_attempt(endpoint, remaining, deadline_, stop);
                 auto& result = std::get<Result>(step);
                 if (auto* response = std::get_if<Response>(&result)) {
                     success = std::move(*response);
-                } else if (auto* error = std::get_if<RetryError>(&result)) {
-                    last_response = std::move(error->last_response);
+                } else if (std::holds_alternative<RequestFailed>(result)) {
                     failed = true;
                 }
             } catch (...) {
@@ -66,14 +58,8 @@ public:
 
             {
                 std::lock_guard lock(state_.mutex);
-                ++state_.completed;
-                state_.attempts += attempts;
                 if (failed) {
                     ++state_.errors;
-                    state_.last_response = std::move(last_response);
-                    if (state_.errors == replicas_) {
-                        state_.all_failed_at = detail::Clock::now();
-                    }
                 }
                 // Publish a response and its readiness in one critical section.
                 if (!state_.winner && !state_.exception) {
@@ -103,7 +89,6 @@ private:
     SharedState& state_;
     const RetryOptions options_;
     const detail::Clock::time_point deadline_;
-    const std::size_t replicas_;
     std::vector<std::jthread> workers_;
 };
 
@@ -140,7 +125,7 @@ Result HedgingClient::execute(const std::vector<IEndpoint*>& endpoints,
     const auto hedge_at = std::min(deadline,
         detail::deadline_after(started_at, options_.hedging_delay));
     if (stop.stop_requested()) {
-        return Cancelled{0};
+        return Cancelled{};
     }
 
     SharedState state;
@@ -162,7 +147,7 @@ Result HedgingClient::execute(const std::vector<IEndpoint*>& endpoints,
             workers.start(*endpoints[i]);
         }
         state.wake.wait_until(lock, stop, deadline, [&] {
-            return state.winner || state.exception || state.all_failed_at;
+            return state.winner || state.exception || state.errors == endpoints.size();
         });
     }
 
@@ -170,7 +155,7 @@ Result HedgingClient::execute(const std::vector<IEndpoint*>& endpoints,
     workers.stop_and_join();
     lock.lock();
     if (stop.stop_requested()) {
-        return Cancelled{state.attempts};
+        return Cancelled{};
     }
     if (state.winner) {
         return std::move(*state.winner);
@@ -178,10 +163,7 @@ Result HedgingClient::execute(const std::vector<IEndpoint*>& endpoints,
     if (state.exception) {
         std::rethrow_exception(state.exception);
     }
-    if (state.all_failed_at && *state.all_failed_at < deadline) {
-        return AllReplicasFailed{state.attempts, std::move(state.last_response)};
-    }
-    return RetryError{ExhaustedBudget::latency, state.attempts, std::move(state.last_response)};
+    return RequestFailed{};
 }
 
 } // namespace resilience

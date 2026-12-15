@@ -37,10 +37,9 @@ same budget checks, cancellation, and attempt execution.
 `include/resilience/retry_attempt.hpp`. Each client creates a mutable local copy
 of `RetryOptions` named `remaining`. `make_request_deadline(options)` validates
 the initial configuration and establishes one fixed deadline per logical request.
-The attempt count starts at zero and the last response starts empty.
 
 Each sequential call to
-`execute_attempt(endpoint, remaining, deadline, attempts, last_response, stop)`
+`execute_attempt(endpoint, remaining, deadline, stop)`
 checks cancellation and budgets, performs at most one subrequest, and decrements
 `remaining.max_attempts` and the matching error counter. The timing fields remain
 unchanged: the fixed deadline enforces total latency, and
@@ -71,16 +70,17 @@ Backoff waits and endpoint selection remain in the outer strategy.
 - Basic retries happen immediately, including after 4xx as required by the
   assignment. Backoff retries use the delays described below.
 
-Timeout is a client-side outcome, rather than a server status code. The result is
-`std::variant<Response, RetryError, Cancelled, AllReplicasFailed>`: success preserves the 2xx payload;
-an error identifies the exhausted budget, attempt count, and last attempt's
-response, if any. Cancellation observed while waiting returns `Cancelled{attempts}` and
-does not consume a timeout budget. A pre-cancelled call sends no subrequests.
+Timeout is a client-side outcome, rather than a server status code. The public
+result is `std::variant<Response, RequestFailed, Cancelled>`. A successful response
+preserves its 2xx status and payload. `RequestFailed{}` covers budget exhaustion
+and all replicas failing; no failure classification or diagnostic fields are
+returned. `Cancelled{}` represents caller cancellation and does not consume a
+timeout budget. A pre-cancelled call sends no subrequests. Internally, 4xx, 5xx,
+and timeout remain distinct so the appropriate counters and backoff rules apply.
 
 A successful response received within its attempt deadline is accepted even if
-worker cleanup finishes after the total deadline. Otherwise, total latency
-exhaustion takes precedence over other budgets, followed by the corresponding
-error budget, then the attempt limit. Unexpected endpoint exceptions propagate
+worker cleanup finishes after the total deadline. Exhausting any budget ends the
+request with `RequestFailed{}`. Unexpected endpoint exceptions propagate
 to the caller rather than being retried as server failures.
 
 ## Exponential backoff
@@ -131,17 +131,17 @@ completion/error counters, and exception state. Workers publish their results
 under that mutex and notify a condition variable so the coordinator can observe
 any success or completion without polling futures.
 
-Each worker calls `execute_attempt` with its own mutable options and metadata.
+Each worker calls `execute_attempt` with its own mutable options copy.
 Only `RetryOptions::latency_budget` applies to hedging; attempt/error limits and
 the configured per-attempt timeout are ignored. Each branch is configured for one
 attempt allowed to run until the same absolute deadline, so later launches use
 only the time remaining for the logical request.
 
 The first published success wins. The selected early-failure policy returns
-`AllReplicasFailed{attempts, last_response}` as soon as every replica has failed;
-this is distinct from `RetryError{ExhaustedBudget::latency, ...}` when the deadline
-expires while attempts are outstanding. In particular, this policy adds an early
-failure condition to the assignment's latency-only failure rule.
+`RequestFailed{}` as soon as every replica has failed. Deadline expiration returns
+the same failure type. Only the error counter is needed; no failure timestamp is
+stored. The early-failure policy adds a condition to the assignment's latency-only
+failure rule.
 
 On success, failure, timeout, or external cancellation, all outstanding workers
 receive stop requests and are joined before shared state is destroyed. An
