@@ -45,8 +45,7 @@ public:
             std::exception_ptr exception;
             bool failed = false;
             try {
-                auto step = execute_attempt(endpoint, remaining, deadline_, stop);
-                auto& result = std::get<Result>(step);
+                auto result = execute_attempt(endpoint, remaining, deadline_, stop);
                 if (auto* response = std::get_if<Response>(&result)) {
                     success = std::move(*response);
                 } else if (std::holds_alternative<RequestFailed>(result)) {
@@ -163,7 +162,7 @@ Result HedgingClient::execute(const std::vector<IEndpoint*>& endpoints,
     if (state.exception) {
         std::rethrow_exception(state.exception);
     }
-    return RequestFailed{};
+    return RequestFailed{Stopped{}, false};
 }
 
 } // namespace resilience

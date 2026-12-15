@@ -1,7 +1,6 @@
 #include "resilience/round_robin_client.hpp"
 
 #include <stdexcept>
-#include <utility>
 
 namespace resilience {
 
@@ -20,9 +19,10 @@ Result RoundRobinClient::execute(const std::vector<IEndpoint*>& endpoints,
     RetryOptions remaining = options;
     std::size_t index = 0;
     while (true) {
-        auto step = execute_attempt(*endpoints[index], remaining, deadline, stop);
-        if (auto* result = std::get_if<Result>(&step)) {
-            return std::move(*result);
+        auto result = execute_attempt(*endpoints[index], remaining, deadline, stop);
+        const auto* failure = std::get_if<RequestFailed>(&result);
+        if (!failure || !failure->retryable) {
+            return result;
         }
         index = (index + 1) % endpoints.size();
     }

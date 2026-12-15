@@ -24,26 +24,29 @@ struct RetryOptions {
     std::chrono::milliseconds subrequest_latency_budget{100};
 };
 
-struct RequestFailed {};
+struct HttpError {
+    int status;
+};
+struct Timeout {};
+struct Stopped {};
 struct Cancelled {};
 
-using Result = std::variant<Response, RequestFailed, Cancelled>;
-
-struct RetryAgain {
-    bool needs_backoff;
+struct RequestFailed {
+    std::variant<HttpError, Timeout, Stopped> cause = Stopped{};
+    bool retryable = false;
 };
 
-// Either a final result or permission for the strategy to make another attempt.
-using RetryStepResult = std::variant<Result, RetryAgain>;
+// Response always means a successful 2xx outcome.
+using Result = std::variant<Response, RequestFailed, Cancelled>;
 
 // Validates initial options and starts one overall deadline per logical request.
 std::chrono::steady_clock::time_point make_request_deadline(const RetryOptions& options);
 
 // Pass a mutable options copy and share all state across sequential attempts.
 // Consumes max_attempts and the matching error counter; timing fields stay fixed.
-// Stop on Result; only RetryAgain permits another attempt.
-RetryStepResult execute_attempt(IEndpoint& endpoint, RetryOptions& remaining,
-                                std::chrono::steady_clock::time_point request_deadline,
-                                std::stop_token stop = {});
+// Only RequestFailed with retryable == true permits another attempt.
+Result execute_attempt(IEndpoint& endpoint, RetryOptions& remaining,
+                       std::chrono::steady_clock::time_point request_deadline,
+                       std::stop_token stop = {});
 
 } // namespace resilience

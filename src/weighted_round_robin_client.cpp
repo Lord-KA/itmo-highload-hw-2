@@ -118,19 +118,17 @@ Result WeightedRoundRobinClient::execute(const std::vector<IEndpoint*>& endpoint
             return Cancelled{};
         }
         if (detail::Clock::now() >= deadline || remaining.max_attempts == 0) {
-            return RequestFailed{};
+            return RequestFailed{Stopped{}, false};
         }
         const auto index = select_replica();
         ObservedEndpoint endpoint(*endpoints[index]);
-        auto step = execute_attempt(endpoint, remaining, deadline, stop);
-        if (auto* result = std::get_if<Result>(&step)) {
-            if (endpoint.started() && !std::holds_alternative<Cancelled>(*result)) {
-                record_outcome(index, std::holds_alternative<Response>(*result));
-            }
-            return std::move(*result);
+        auto result = execute_attempt(endpoint, remaining, deadline, stop);
+        if (endpoint.started() && !std::holds_alternative<Cancelled>(result)) {
+            record_outcome(index, std::holds_alternative<Response>(result));
         }
-        if (endpoint.started()) {
-            record_outcome(index, false);
+        const auto* failure = std::get_if<RequestFailed>(&result);
+        if (!failure || !failure->retryable) {
+            return result;
         }
     }
 }

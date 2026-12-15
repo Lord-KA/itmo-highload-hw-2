@@ -2,7 +2,6 @@
 #include "resilience/common.hpp"
 
 #include <algorithm>
-#include <utility>
 
 namespace resilience {
 
@@ -13,11 +12,14 @@ Result RetryClient::execute(IEndpoint& endpoint, const RetryOptions& options,
     std::size_t delayed_retries = 0;
 
     while (true) {
-        auto step = execute_attempt(endpoint, remaining, deadline, stop);
-        if (auto* result = std::get_if<Result>(&step)) {
-            return std::move(*result);
+        auto result = execute_attempt(endpoint, remaining, deadline, stop);
+        const auto* failure = std::get_if<RequestFailed>(&result);
+        if (!failure || !failure->retryable) {
+            return result;
         }
-        if (std::get<RetryAgain>(step).needs_backoff) {
+        const auto* http_error = std::get_if<HttpError>(&failure->cause);
+        if (std::holds_alternative<Timeout>(failure->cause) ||
+            (http_error && http_error->status >= 500 && http_error->status < 600)) {
             const auto delay = retry_delay(++delayed_retries);
             if (delay.count() > 0) {
                 const auto wake_at =

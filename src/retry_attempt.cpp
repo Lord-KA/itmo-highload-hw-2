@@ -16,26 +16,19 @@ namespace resilience {
 
 namespace {
 
-enum class AttemptFailure {
-    timeout,
-    cancelled,
-};
-
-using AttemptResult = std::variant<Response, AttemptFailure>;
-
 struct Completion {
     std::optional<Response> response;
     detail::Clock::time_point completed_at;
 };
 
 // Runs one endpoint call and joins its worker before returning.
-AttemptResult send_until(IEndpoint& endpoint, detail::Clock::time_point deadline,
-                         std::stop_token stop) {
+Result send_until(IEndpoint& endpoint, detail::Clock::time_point deadline,
+                  std::stop_token stop) {
     if (stop.stop_requested()) {
-        return AttemptFailure::cancelled;
+        return Cancelled{};
     }
     if (detail::Clock::now() >= deadline) {
-        return AttemptFailure::timeout;
+        return RequestFailed{Timeout{}};
     }
 
     std::promise<Completion> promise;
@@ -59,20 +52,30 @@ AttemptResult send_until(IEndpoint& endpoint, detail::Clock::time_point deadline
 
     if (future.wait_until(deadline) != std::future_status::ready) {
         worker.request_stop();
-        return stop.stop_requested() ? AttemptFailure::cancelled : AttemptFailure::timeout;
+        if (stop.stop_requested()) {
+            return Cancelled{};
+        }
+        return RequestFailed{Timeout{}};
     }
 
     auto completion = future.get();
     if (stop.stop_requested()) {
-        return AttemptFailure::cancelled;
+        return Cancelled{};
     }
     if (completion.completed_at >= deadline) {
-        return AttemptFailure::timeout;
+        return RequestFailed{Timeout{}};
     }
     if (!completion.response) {
         throw std::logic_error("endpoint cancelled without a stop request");
     }
-    return std::move(*completion.response);
+    const int status = completion.response->status;
+    if (status >= 200 && status < 300) {
+        return std::move(*completion.response);
+    }
+    if (status >= 400 && status < 600) {
+        return RequestFailed{HttpError{status}};
+    }
+    throw std::invalid_argument("endpoint returned an unsupported status");
 }
 
 } // namespace
@@ -99,70 +102,48 @@ bool consume_error(std::size_t& remaining) {
 
 } // namespace
 
-RetryStepResult execute_attempt(IEndpoint& endpoint, RetryOptions& remaining,
-                                detail::Clock::time_point request_deadline,
-                                std::stop_token stop) {
+Result execute_attempt(IEndpoint& endpoint, RetryOptions& remaining,
+                       detail::Clock::time_point request_deadline,
+                       std::stop_token stop) {
     if (stop.stop_requested()) {
-        return Result{Cancelled{}};
+        return Cancelled{};
     }
     const auto now = detail::Clock::now();
     if (now >= request_deadline) {
-        return Result{RequestFailed{}};
+        return RequestFailed{Stopped{}, false};
     }
     if (remaining.max_attempts == 0) {
-        return Result{RequestFailed{}};
+        return RequestFailed{Stopped{}, false};
+    }
+    if (remaining.latency_budget.count() <= 0 ||
+        remaining.subrequest_latency_budget.count() <= 0) {
+        throw std::invalid_argument("latency budgets must be positive");
     }
 
     const auto deadline = std::min(
         request_deadline, detail::deadline_after(now, remaining.subrequest_latency_budget));
     --remaining.max_attempts;
-    std::optional<Response> response;
-    auto attempt = send_until(endpoint, deadline, stop);
-    if (auto* reply = std::get_if<Response>(&attempt)) {
-        response = std::move(*reply);
-    } else {
-        if (std::get<AttemptFailure>(attempt) == AttemptFailure::cancelled) {
-            return Result{Cancelled{}};
-        }
-    }
+    auto result = send_until(endpoint, deadline, stop);
     // send_until accepted this response before cleanup. A later stop request
     // or deadline must not discard an already accepted successful response.
-    if (response && response->status >= 200 && response->status < 300) {
-        return Result{std::move(*response)};
+    if (!std::holds_alternative<RequestFailed>(result)) {
+        return result;
     }
     if (stop.stop_requested()) {
-        return Result{Cancelled{}};
-    }
-    if (detail::Clock::now() >= request_deadline) {
-        return Result{RequestFailed{}};
+        return Cancelled{};
     }
 
-    bool needs_backoff = false;
-    if (!response) {
-        if (consume_error(remaining.timeouts)) {
-            return Result{RequestFailed{}};
-        }
-        needs_backoff = true;
+    auto& failure = std::get<RequestFailed>(result);
+    bool exhausted = false;
+    if (std::holds_alternative<Timeout>(failure.cause)) {
+        exhausted = consume_error(remaining.timeouts);
     } else {
-        const int status = response->status;
-        if (status >= 400 && status < 500) {
-            if (consume_error(remaining.fast_errors)) {
-                return Result{RequestFailed{}};
-            }
-        } else if (status >= 500 && status < 600) {
-            if (consume_error(remaining.failures)) {
-                return Result{RequestFailed{}};
-            }
-            needs_backoff = true;
-        } else {
-            throw std::invalid_argument("endpoint returned an unsupported status");
-        }
+        const auto status = std::get<HttpError>(failure.cause).status;
+        exhausted = consume_error(status < 500 ? remaining.fast_errors : remaining.failures);
     }
-
-    if (remaining.max_attempts == 0) {
-        return Result{RequestFailed{}};
-    }
-    return RetryAgain{needs_backoff};
+    failure.retryable = !exhausted && remaining.max_attempts > 0 &&
+                        detail::Clock::now() < request_deadline;
+    return result;
 }
 
 } // namespace resilience

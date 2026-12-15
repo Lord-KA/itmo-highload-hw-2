@@ -45,8 +45,31 @@ void require_throws(Function function) {
     throw std::runtime_error("expected exception was not thrown");
 }
 
+const RequestFailed& require_failure(const Result& result, bool retryable = false) {
+    const auto* failure = std::get_if<RequestFailed>(&result);
+    require(failure != nullptr, "expected request failure");
+    require(failure->retryable == retryable, "incorrect failure retryability");
+    return *failure;
+}
+
 void require_error(const Result& result) {
-    require(std::holds_alternative<RequestFailed>(result), "expected request failure");
+    require_failure(result);
+}
+
+void require_http_error(const Result& result, int status, bool retryable = false) {
+    const auto& failure = require_failure(result, retryable);
+    const auto* error = std::get_if<HttpError>(&failure.cause);
+    require(error && error->status == status, "failed HTTP status was not preserved");
+}
+
+void require_timeout(const Result& result, bool retryable = false) {
+    const auto& failure = require_failure(result, retryable);
+    require(std::holds_alternative<Timeout>(failure.cause), "timeout cause was not preserved");
+}
+
+void require_stopped(const Result& result) {
+    const auto& failure = require_failure(result);
+    require(std::holds_alternative<Stopped>(failure.cause), "expected generic terminal failure");
 }
 
 // Used only for sequential attempts; timestamps are read after execute joins them.
@@ -189,7 +212,7 @@ void default_does_not_retry_errors() {
         options.max_attempts = 5;
 
         const auto result = DefaultClient{}.execute(endpoint, options);
-        require_error(result);
+        require_http_error(result, status);
         require(endpoint.calls() == 1, "default strategy retried an error");
         require(options.max_attempts == 5, "default strategy changed the caller's options");
     }
@@ -205,7 +228,7 @@ void default_enforces_total_deadline() {
     const auto start = Clock::now();
     const auto result = DefaultClient{}.execute(endpoint, options);
     const auto elapsed = Clock::now() - start;
-    require_error(result);
+    require_timeout(result);
     require(elapsed >= 30ms && elapsed < 1s, "total deadline was not enforced");
 }
 
@@ -218,7 +241,7 @@ void default_cancels_slow_response() {
     const auto start = Clock::now();
     const auto result = DefaultClient{}.execute(endpoint, options);
     const auto elapsed = Clock::now() - start;
-    require_error(result);
+    require_timeout(result);
     require(elapsed >= 10ms && elapsed < 1s, "slow request was not cancelled promptly");
 }
 
@@ -278,7 +301,7 @@ void retries_stop_at_response_error_budgets() {
         options.failures = 2;
 
         const auto result = RetryClient{}.execute(endpoint, options);
-        require_error(result);
+        require_http_error(result, status);
         require(endpoint.calls() == 2, "request sent after error budget exhaustion");
     }
 }
@@ -308,7 +331,7 @@ void retries_stop_at_timeout_budget() {
     options.timeouts = 2;
 
     const auto result = RetryClient{}.execute(endpoint, options);
-    require_error(result);
+    require_timeout(result);
     require(endpoint.calls() == 2, "timeout budget was exceeded");
 }
 
@@ -322,7 +345,7 @@ void retries_stop_at_attempt_budget() {
     options.max_attempts = 2;
 
     const auto result = RetryClient{}.execute(endpoint, options);
-    require_error(result);
+    require_http_error(result, 500);
     require(endpoint.calls() == 2, "attempt limit did not include the first call");
 }
 
@@ -342,9 +365,7 @@ void retries_share_total_deadline() {
     const auto start = Clock::now();
     const auto result = RetryClient{}.execute(endpoint, options);
     const auto elapsed = Clock::now() - start;
-    const auto* error = std::get_if<RequestFailed>(&result);
-    require(error != nullptr,
-            "retries did not share the total latency budget");
+    require_timeout(result);
     require(endpoint.calls() >= 1 && endpoint.calls() <= 2,
             "new attempt started after the total deadline");
     require(elapsed >= 45ms && elapsed < 1s, "total deadline was reset between retries");
@@ -366,7 +387,7 @@ void zero_error_budgets_stop_on_first_error() {
         options.fast_errors = 0;
         options.failures = 0;
 
-        require_error(RetryClient{}.execute(endpoint, options));
+        require_http_error(RetryClient{}.execute(endpoint, options), status);
         require(endpoint.calls() == 1, "zero error budget allowed a retry");
     }
 
@@ -374,7 +395,7 @@ void zero_error_budgets_stop_on_first_error() {
     RetryOptions options;
     options.timeouts = 0;
     options.subrequest_latency_budget = 10ms;
-    require_error(RetryClient{}.execute(endpoint, options));
+    require_timeout(RetryClient{}.execute(endpoint, options));
     require(endpoint.calls() == 1, "zero timeout budget allowed a retry");
 }
 
@@ -516,7 +537,7 @@ void backoff_waits_within_total_deadline() {
         const auto start = Clock::now();
         const auto result = client.execute(endpoint, options);
         const auto elapsed = Clock::now() - start;
-        require_error(result);
+        require_stopped(result);
         require(endpoint.calls() == 1, "backoff sent a request after the total deadline");
         require(elapsed >= 20ms && elapsed < 1s, "backoff exceeded the total latency budget");
     }
@@ -569,11 +590,10 @@ void retry_step_distinguishes_retry_from_final_result() {
     RetryOptions remaining = options;
 
     const auto slow_step = execute_attempt(failure, remaining, deadline);
-    require(std::get<RetryAgain>(slow_step).needs_backoff, "5xx did not permit backoff");
+    require_http_error(slow_step, 500, true);
     const auto fast_step = execute_attempt(fast_error, remaining, deadline);
-    require(!std::get<RetryAgain>(fast_step).needs_backoff, "4xx incorrectly requested backoff");
-    const auto final_step = execute_attempt(success, remaining, deadline);
-    const auto& result = std::get<Result>(final_step);
+    require_http_error(fast_step, 400, true);
+    const auto result = execute_attempt(success, remaining, deadline);
     const auto* response = std::get_if<Response>(&result);
     require(response && response->body == "recovered", "step did not return final success");
     require(remaining.max_attempts == 0,
@@ -587,7 +607,86 @@ void retry_step_distinguishes_retry_from_final_result() {
             "step mutated the request configuration");
 }
 
+void retry_step_classifies_failures_and_retryability() {
+    for (const int status : {429, 503, 0}) {
+        for (const std::size_t limit : {0, 1, 2}) {
+            const Step step = status == 0 ? Step{std::nullopt, {}}
+                                          : Step{0ms, {status, "error"}};
+            ScriptedEndpoint endpoint({step});
+            RetryOptions remaining;
+            remaining.subrequest_latency_budget = 5ms;
+            auto& error_budget = status == 0 ? remaining.timeouts
+                                : status < 500 ? remaining.fast_errors : remaining.failures;
+            error_budget = limit;
+            const auto deadline = make_request_deadline(remaining);
+
+            const auto result = execute_attempt(endpoint, remaining, deadline);
+            if (status == 0) {
+                require_timeout(result, limit > 1);
+            } else {
+                require_http_error(result, status, limit > 1);
+            }
+            require(error_budget == (limit > 0 ? limit - 1 : 0),
+                    "matching failure budget was not consumed");
+            require(remaining.max_attempts == 2, "failure consumed the wrong attempt count");
+            require(endpoint.calls() == 1, "one attempt sent multiple requests");
+        }
+
+        ScriptedEndpoint endpoint({status == 0 ? Step{std::nullopt, {}}
+                                               : Step{0ms, {status, "last"}}});
+        RetryOptions remaining;
+        remaining.max_attempts = 1;
+        remaining.subrequest_latency_budget = 5ms;
+        const auto result = execute_attempt(endpoint, remaining, make_request_deadline(remaining));
+        if (status == 0) {
+            require_timeout(result);
+        } else {
+            require_http_error(result, status);
+        }
+    }
+}
+
+void final_failure_preserves_cause_after_worker_cleanup() {
+    class EndpointWithSlowCleanup final : public IEndpoint {
+    public:
+        explicit EndpointWithSlowCleanup(Step step) : endpoint_({std::move(step)}) {}
+
+        std::optional<Response> send(std::stop_token stop) override {
+            struct Cleanup {
+                ~Cleanup() { std::this_thread::sleep_for(150ms); }
+            };
+            thread_local Cleanup cleanup;
+            return endpoint_.send(stop);
+        }
+
+    private:
+        ScriptedEndpoint endpoint_;
+    };
+
+    for (const int status : {429, 503, 0}) {
+        EndpointWithSlowCleanup endpoint(status == 0 ? Step{std::nullopt, {}}
+                                                     : Step{0ms, {status, "on time"}});
+        RetryOptions remaining;
+        remaining.latency_budget = 100ms;
+        remaining.subrequest_latency_budget = 20ms;
+        const auto deadline = make_request_deadline(remaining);
+
+        const auto result = execute_attempt(endpoint, remaining, deadline);
+        require(Clock::now() >= deadline, "worker cleanup did not cross the total deadline");
+        if (status == 0) {
+            require_timeout(result);
+            require(remaining.timeouts == 2, "final timeout did not consume its error budget");
+        } else {
+            require_http_error(result, status);
+            require((status < 500 ? remaining.fast_errors : remaining.failures) == 2,
+                    "final HTTP failure did not consume its error budget");
+        }
+        require(remaining.max_attempts == 2, "cleanup triggered another attempt");
+    }
+}
+
 void retry_step_checks_deadline_and_cancellation_before_sending() {
+    require_stopped(Result{RequestFailed{}});
     ScriptedEndpoint endpoint({{0ms, {200, "unused"}}});
     RetryOptions options;
     options.latency_budget = 5ms;
@@ -596,16 +695,51 @@ void retry_step_checks_deadline_and_cancellation_before_sending() {
     std::this_thread::sleep_until(expired_deadline);
     const auto expired_step =
         execute_attempt(endpoint, remaining, expired_deadline);
-    require_error(std::get<Result>(expired_step));
+    require_stopped(expired_step);
+    require(remaining.max_attempts == options.max_attempts,
+            "expired step consumed an attempt");
+
+    remaining.max_attempts = 0;
+    const auto exhausted_step = execute_attempt(endpoint, remaining, make_request_deadline(options));
+    require_stopped(exhausted_step);
 
     const auto deadline = make_request_deadline(options);
     std::stop_source source;
     source.request_stop();
     const auto cancelled_step =
         execute_attempt(endpoint, remaining, deadline, source.get_token());
-    const auto* result = std::get_if<Cancelled>(&std::get<Result>(cancelled_step));
+    const auto* result = std::get_if<Cancelled>(&cancelled_step);
     require(result != nullptr, "step did not return preexisting cancellation");
     require(endpoint.calls() == 0, "expired or cancelled step sent a subrequest");
+}
+
+void public_clients_return_final_failures() {
+    RetryClient retry;
+    ExponentialBackoffClient backoff({1ms, 1ms});
+    DefaultClient default_client;
+    const IClient* clients[] = {&retry, &backoff, &default_client};
+    RetryOptions options;
+    options.max_attempts = 2;
+
+    for (const auto* client : clients) {
+        ScriptedEndpoint endpoint({{0ms, {503, "first"}}, {0ms, {503, "last"}}});
+        require_http_error(client->execute(endpoint, options), 503);
+    }
+
+    RoundRobinClient round_robin;
+    WeightedRoundRobinClient weighted(2);
+    HedgingClient hedging({0ms});
+    const IMultiClient* multi_clients[] = {&round_robin, &weighted, &hedging};
+    for (const auto* client : multi_clients) {
+        ScriptedEndpoint first({{0ms, {429, "first"}}});
+        ScriptedEndpoint second({{0ms, {503, "last"}}});
+        const auto result = client->execute({&first, &second}, options);
+        if (client == &hedging) {
+            require_stopped(result);
+        } else {
+            require_http_error(result, 503);
+        }
+    }
 }
 
 void mutable_retry_options_copy_is_independent() {
@@ -621,7 +755,7 @@ void mutable_retry_options_copy_is_independent() {
     const auto start = Clock::now();
     const auto step = execute_attempt(endpoint, remaining, deadline);
     const auto elapsed = Clock::now() - start;
-    require_error(std::get<Result>(step));
+    require_timeout(step);
     require(elapsed >= 10ms && elapsed < 500ms,
             "caller configuration changes affected the active request");
 }
@@ -866,9 +1000,7 @@ void hedging_returns_when_all_replicas_fail() {
     HedgingClient client({5s});
     const auto start = Clock::now();
     const auto result = client.execute({&first, &second}, RetryOptions{});
-    const auto* error = std::get_if<RequestFailed>(&result);
-    require(error != nullptr,
-            "all failed replicas did not report request failure");
+    require_stopped(result);
     require(Clock::now() - start < 500ms, "all failed replicas waited until the deadline");
     require(first.calls() == 1 && second.calls() == 1, "failed replica was retried");
 }
@@ -883,9 +1015,7 @@ void hedging_enforces_one_overall_deadline() {
         const auto start = Clock::now();
         const auto result = client.execute({&first, &second}, options);
         const auto elapsed = Clock::now() - start;
-        const auto* error = std::get_if<RequestFailed>(&result);
-        require(error != nullptr,
-                "hanging replicas did not report latency exhaustion");
+        require_stopped(result);
         require(elapsed >= 50ms && elapsed < 500ms, "replicas restarted the overall deadline");
         require(first.calls() == 1 && second.calls() <= 1, "hanging replica was retried");
         if (delay > options.latency_budget) {
@@ -1287,8 +1417,13 @@ int main() {
         {"backoff rejects invalid delays", backoff_rejects_invalid_delays},
         {"retry step distinguishes retry from final result",
          retry_step_distinguishes_retry_from_final_result},
+        {"retry step classifies failures and retryability",
+         retry_step_classifies_failures_and_retryability},
+        {"final failure preserves cause after worker cleanup",
+         final_failure_preserves_cause_after_worker_cleanup},
         {"retry step checks deadline and cancellation before sending",
          retry_step_checks_deadline_and_cancellation_before_sending},
+        {"public clients return final failures", public_clients_return_final_failures},
         {"mutable retry options copy is independent", mutable_retry_options_copy_is_independent},
         {"round-robin rotates each attempt and wraps", round_robin_rotates_each_attempt_and_wraps},
         {"round-robin shares attempt limit", round_robin_shares_attempt_limit},
